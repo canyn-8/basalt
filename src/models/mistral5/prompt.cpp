@@ -237,7 +237,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
-    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+    const int chunks = most > 0 ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
+    const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
+    uint64_t extra = rows_ * extra_per_row;
     for (int round = 0;; ++round) {
         const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
@@ -251,8 +253,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
-        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
-            extra = 0;
+        if (!lent && extra > 0) {
+            // Try narrower chunks before giving up their shared sweep of the off-card experts.
+            // At half width keep the single-chunk fallback for cards short even there.
+            if (rows_ > kMaxChunk / 2) {
+                rows_ = fit_ = rows_ - kMinChunk;
+                own = work_bytes(rows_) + kMargin;
+                extra = rows_ * extra_per_row;
+            } else {
+                extra = 0;
+            }
             round = -1;
             continue;
         }
