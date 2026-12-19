@@ -281,10 +281,26 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) ((rows + rows_ - 1) / rows_)});
+        const uint64_t fixed = tier->free_floor() + 2 * (uint64_t) most * slot;
+        const auto capacity = [&](int width, uint64_t work) {
+            const uint64_t spare = free_b > fixed + work ? free_b - fixed - work : 0;
+            return (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (width * pass_row_bytes(g)),
+                                             (uint64_t) ((rows + width - 1) / width)});
+        };
+        pass = capacity(rows_, own);
+        // A single chunk pays for a full sweep of the off-card experts. Trade some workspace for
+        // extra streams within the same loan, only when the pass then covers more rows.
+        if (pass == 1) {
+            const int wide = rows_;
+            for (int width = wide - kMinChunk; width >= wide / 2 && width >= kMinChunk; width -= kMinChunk) {
+                const int count = std::min(pass_limit(), capacity(width, work_bytes(width) + kMargin));
+                if (count * width > pass * rows_) {
+                    rows_ = fit_ = width;
+                    pass = count;
+                }
+                if (count == pass_limit()) break;
+            }
+        }
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
