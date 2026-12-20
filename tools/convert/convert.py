@@ -105,7 +105,7 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
 
 From a Muse Glimmer 1.5 text GGUF (tools/convert/museglimmer_gguf.py)
-  --gguf FILE        IQ3_S weights with Q4_K values and a Q6_K output head, preserving GGML blocks
+  --gguf FILE        IQ3_S or mixed UD-IQ3_M / UD-IQ3_XXS weights, preserving GGML blocks
   --drafter FILE     optional matching DFlash 2 Q4_K GGUF. Supply the same files to --verify
 
 From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)

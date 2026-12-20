@@ -91,17 +91,22 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
 
-## Text-only IQ3_S GGUF
+## Text-only IQ3 GGUF
 
-The native GGUF path supports the Muse Glimmer 1.5 30B layout used by AtomicChat's
-`Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf`. It requires IQ3_S embeddings and projections,
-Q4_K attention value projections and a Q6_K output head. The converter checks each tensor.
-Unsloth's UD-IQ3_M, UD-IQ3_XXS and UD-Q3_K_XL variants use different layouts and are unsupported.
-A matching DFlash 2 Q4_K drafter is optional. Run one text slot on a single GPU.
+Run one text slot on a single GPU. The converter checks shapes and types per tensor. The supported
+Muse Glimmer 1.5 30B targets are
+
+- AtomicChat IQ3_S with IQ3_S embeddings, Q4_K values and a Q6_K output head.
+- [Unsloth UD-IQ3_M and UD-IQ3_XXS](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
+  with Q4_K embeddings and output head. The projections mix Q4_K, Q5_K, IQ3_S and IQ3_XXS.
+  UD-IQ3_XXS also uses IQ2_S in some feed-forward layers.
+
+A matching DFlash 2 Q4_K drafter is optional. Set `target` to the local GGUF path.
 
 ```sh
-python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --out muse.basalt
-python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --verify muse.basalt
+target=Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf
+python tools/convert/convert.py --gguf "$target" --drafter dflash-Q4_K.gguf --out muse.basalt
+python tools/convert/convert.py --gguf "$target" --drafter dflash-Q4_K.gguf --verify muse.basalt
 ```
 
 Omit both occurrences of `--drafter` for a target-only pack. Verification repeats the layout changes, compares

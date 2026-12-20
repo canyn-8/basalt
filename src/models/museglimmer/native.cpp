@@ -30,7 +30,7 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
     for (int i = 0; i < rows; i += 8) {
         const auto* q = static_cast<const uint8_t*>(b.q8) + i * (K / 32) * 36;
         const int n = std::min(rows - i, 8);
-        if (m.type == 21) bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
+        if (native_iq(m.type)) bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
         else bk::native_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
     }
     if (dst != y && cudaMemcpy2DAsync(y, ld * sizeof(float), dst, N * sizeof(float), N * sizeof(float), rows,

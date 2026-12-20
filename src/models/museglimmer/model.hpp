@@ -35,6 +35,9 @@ struct NativeWork {
     void* q8 = nullptr;
 };
 
+// The I-quants use the IQ dot products. K-quants use the native MMVQ adapter.
+constexpr bool native_iq(int type) { return type == 18 || type == 21 || type == 22; }  // IQ3_XXS, IQ3_S, IQ2_S
+
 /// NVFP4 planes and tensor scale, or unmodified GGUF blocks with their type id.
 struct Mat {
     const uint8_t* w = nullptr;

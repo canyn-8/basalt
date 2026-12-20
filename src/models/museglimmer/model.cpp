@@ -225,10 +225,21 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
 // Dense GGUF matrices keep their GGML block alignment inside one allocation.
 static uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 
+static bool native_matrix(const std::string& name, int type) {
+    if (name.starts_with("dflash.")) return type == 12;
+    if (name == "token_embd") return type == 12 || type == 21;
+    if (name == "output") return type == 12 || type == 14;
+    if (name.ends_with(".attn_gate")) return type == 18 || type == 21;
+    if (name.ends_with(".attn_v")) return type == 12 || type == 13;
+    if (name.ends_with(".ffn_down")) return type == 12 || type == 21;
+    if (name.ends_with(".ffn_gate") || name.ends_with(".ffn_up")) return type == 12 || native_iq(type);
+    return type == 12 || type == 13 || type == 21;  // attention Q, K and output
+}
+
 static uint64_t native_bytes(const Pack& pack, bool draft) {
     uint64_t size = 0;
     for (const auto& [name, t] : pack.tensors)
-        if ((draft || !name.starts_with("dflash.")) && (t.type == 12 || t.type == 14 || t.type == 21))
+        if ((draft || !name.starts_with("dflash.")) && (native_iq(t.type) || (t.type >= 12 && t.type <= 14)))
             size += aligned_matrix(t.bytes);
     return size;
 }
@@ -237,8 +248,8 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     if (pack_.geo.native) {
-        const int type = name == "output" ? 14 : name.starts_with("dflash.") || name.ends_with("attn_v") ? 12 : 21;
-        if (!t || t->type != type || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
+        const int type = t ? t->type : -1;
+        if (!t || !native_matrix(name, type) || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
             (int64_t) t->shape[1] != rows || t->bytes != rows * kernels::iq_row_bytes(type, K)) {
             err = name + ": invalid native matrix";
             return false;

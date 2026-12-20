@@ -57,6 +57,39 @@ class NativeLayouts(unittest.TestCase):
             with self.subTest(tensors=tensors), self.assertRaisesRegex(ValueError, msg):
                 mg.check_tensors(SimpleNamespace(tensors=tensors), draft)
 
+    def test_mixed_layers(self):
+        h, f, vocab = 6656, 19968, 202048
+        table = {}
+
+        def add(name, typ, *shape):
+            table[name] = SimpleNamespace(name=name, type_id=typ, shape=shape)
+
+        add("output_norm.weight", 0, h)
+        add("token_embd.weight", 12, h, vocab)
+        add("output.weight", 12, h, vocab)
+        for i in range(52):
+            b = f"blk.{i}."
+            for norm in ("attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm"):
+                add(b + norm + ".weight", 0, h)
+            for proj, width in (("q", 4096), ("k", 256), ("v", 256)):
+                add(b + "attn_" + proj + ".weight", (12, 13)[i % 2], h, width)
+            for proj in ("q", "k"):
+                add(b + "attn_" + proj + "_norm.weight", 0, 128)
+            add(b + "attn_gate.weight", (18, 21)[i % 2], h, 4096)
+            add(b + "attn_output.weight", (12, 13, 21)[i % 3], 4096, h)
+            for proj in ("gate", "up"):
+                add(b + "ffn_" + proj + ".weight", (22, 21, 18, 12)[i % 4], h, f)
+            add(b + "ffn_down.weight", (21, 12)[i % 2], f, h)
+        src = SimpleNamespace(tensors=list(table.values()))
+        mg.check_tensors(src)
+        for name, typ in (("blk.51.ffn_down.weight", 22), ("blk.33.attn_q.weight", 14),
+                          ("blk.0.ffn_gate.weight", 30), ("token_embd.weight", 23)):
+            t = table[name]
+            old, t.type_id = t.type_id, typ
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                mg.check_tensors(src)
+            t.type_id = old
+
     def test_verify(self):
         path = str(self.path.with_suffix(".basalt"))
         part = self.part(np.arange(8, dtype=np.uint8))

@@ -253,10 +253,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
         // rounded to NVFP4 with per-token scales
         if (g.native) {
-            quant_product(w.q, native_x_, qg_, QG, rows, st);
-            quant_product(w.qgate, nullptr, qg_ + qd, QG, rows, st);
-            quant_product(w.k, nullptr, qg_ + 2 * qd, QG, rows, st);
-            quant_product(w.v, native_x_, qg_ + 2 * qd + kd, QG, rows, st);
+            // MMQ packs Q8_1 scales and sums according to the consuming weight type.
+            // Keep Q beside K and V so mixed layers also need just two input quantizations.
+            quant_product(w.qgate, native_x_, qg_ + qd, QG, rows, st);
+            quant_product(w.q, w.q.type == w.qgate.type ? nullptr : native_x_, qg_, QG, rows, st);
+            quant_product(w.k, w.k.type == w.q.type ? nullptr : native_x_, qg_ + 2 * qd, QG, rows, st);
+            quant_product(w.v, w.v.type == w.k.type ? nullptr : native_x_, qg_ + 2 * qd + kd, QG, rows, st);
         } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
@@ -273,7 +275,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
             bk::rms_norm_rows(x_, w.ffn_norm, native_x_, rows, E, g.rms_eps, st);
             quant_product(w.gate, native_x_, gate_, F, rows, st);
-            quant_product(w.up, nullptr, up_, F, rows, st);
+            quant_product(w.up, w.up.type == w.gate.type ? nullptr : native_x_, up_, F, rows, st);
             prefill::mmq::swiglu_clamped_quantize(gate_, up_, q8_, w.down.type, rows, F, 0.f, st, nullptr, true);
             quant_product(w.down, nullptr, mlp_, E, rows, st);
         } else {

@@ -87,10 +87,13 @@ int main(int argc, char** argv) {
                     const mg::TensorRef* t = native.find(key);
                     check(t && t->type == type && t->shape.size() == 2 && t->shape[0] == k && t->shape[1] == n, key);
                 };
-                matrix("token_embd.weight", 21, 6656, 202048);
-                matrix("blk.0.attn_q.weight", 21, 6656, 4096);
+                const auto* head = native.find("output.weight");
+                const bool mixed = head && head->type == 12;
+                matrix("token_embd.weight", mixed ? 12 : 21, 6656, 202048);
+                matrix("blk.0.attn_q.weight", mixed ? 12 : 21, 6656, 4096);
+                matrix("blk.0.attn_gate.weight", mixed ? 18 : 21, 6656, 4096);
                 matrix("blk.0.attn_v.weight", 12, 6656, 256);
-                matrix("output.weight", 14, 6656, 202048);
+                matrix("output.weight", mixed ? 12 : 14, 6656, 202048);
                 check(native.geo.draft.block == block, "the drafter is optional");
                 if (block) {
                     matrix("dflash.fc.0.weight", 12, 6656, 6656);
