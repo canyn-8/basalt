@@ -3,6 +3,7 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "models/museglimmer/pack.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -79,6 +80,24 @@ int main(int argc, char** argv) {
             check(d.arch == "museglimmer" && d.n_layers == 52 && d.n_embd == 6656 && d.n_vocab == 202048,
                   "the pack's geometry: 52 layers, 6656 wide, 202048 tokens");
             const int block = gg.get("museglimmer.dflash.block_size") ? 16 : 0;
+            if (gg.get("museglimmer.gguf_native")) {
+                mg::Pack native;
+                check(mg::open_pack(pack, native, err) && native.geo.native, "the loader selects the GGUF layout");
+                auto matrix = [&](const char* key, int type, uint64_t k, uint64_t n) {
+                    const mg::TensorRef* t = native.find(key);
+                    check(t && t->type == type && t->shape.size() == 2 && t->shape[0] == k && t->shape[1] == n, key);
+                };
+                matrix("token_embd.weight", 21, 6656, 202048);
+                matrix("blk.0.attn_q.weight", 21, 6656, 4096);
+                matrix("blk.0.attn_v.weight", 12, 6656, 256);
+                matrix("output.weight", 14, 6656, 202048);
+                check(native.geo.draft.block == block, "the drafter is optional");
+                if (block) {
+                    matrix("dflash.fc.0.weight", 12, 6656, 6656);
+                    matrix("dflash.fc.4.weight", 12, 6656, 6656);
+                    matrix("dflash.blk.4.attn_k.weight", 12, 6656, 1024);
+                }
+            }
             program::CommonOptions o;
             o.model = pack;
             check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,

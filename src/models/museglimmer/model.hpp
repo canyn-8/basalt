@@ -1,6 +1,6 @@
 // src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
-// head), the norms as fp32 factors made from their BF16 weights at load.
+// head), or the GGUF matrices in their GGML blocks. Both paths load norms as fp32 factors.
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
@@ -24,16 +24,30 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+constexpr int kNativeChunk = 512;
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+/// Device scratch shared by the products of one serial window.
+struct NativeWork {
+    float *x = nullptr, *gate = nullptr, *up = nullptr, *tmp = nullptr;
+    void* q8 = nullptr;
+};
+
+/// NVFP4 planes and tensor scale, or unmodified GGUF blocks with their type id.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;
+    NativeWork* native = nullptr;
 };
+
+/// Pass null for bf16 only to reuse the previous product's Q8_1 input, with the same K and row count.
+void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st);
+void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, float* h, int rows, cudaStream_t st);
+void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, float* out, cudaStream_t st);
 
 struct LayerWeights {
     LayerShape sh;
@@ -41,7 +55,7 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
-    Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    Mat qgkv, q, k, v, qgate, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -103,12 +117,15 @@ public:
     uint64_t position_bytes(int card = -1) const;
 
 private:
+    NativeWork native_;
+    uint8_t* blocks_ = nullptr;
+    uint64_t blocks_left_ = 0;
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
-    float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
+    float* load_factors(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now

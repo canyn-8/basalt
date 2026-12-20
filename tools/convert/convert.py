@@ -104,6 +104,10 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
 
+From a Muse Glimmer 1.5 text GGUF (tools/convert/museglimmer_gguf.py)
+  --gguf FILE        IQ3_S weights with Q4_K values and a Q6_K output head, preserving GGML blocks
+  --drafter FILE     optional matching DFlash 2 Q4_K GGUF. Supply the same files to --verify
+
 From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)
   --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-NVFP4: every NVFP4 matrix (projections, embedding, head) keeps its
                      codes and scales as NVFP4_PLANES, an attention layer's q, gate, k and v as one matrix; norms F32;
@@ -580,6 +584,14 @@ def checkpoint_model_type(d: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
+def convert_muse_gguf(a, ap):
+    import museglimmer_gguf
+    try:
+        museglimmer_gguf.build(a)
+    except (KeyError, ValueError, OSError, S.ConvertError) as exc:
+        ap.error(str(exc))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
@@ -673,7 +685,7 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="PATH", help="with a Muse Glimmer GGUF: a DFlash 2 Q4_K GGUF; with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
@@ -797,6 +809,8 @@ def main():
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
+        if source_architecture(Path(a.gguf[0])) == "muse-glimmer":
+            return convert_muse_gguf(a, ap)
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers)
@@ -930,6 +944,8 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "muse-glimmer":
+        return convert_muse_gguf(a, ap)
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

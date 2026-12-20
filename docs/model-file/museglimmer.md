@@ -90,3 +90,24 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 `config.json` are checked against `meta.drafter`, and every drafter tensor byte for byte the same way. It exits 0 when
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
+
+## Text-only IQ3_S GGUF
+
+The native GGUF path supports the Muse Glimmer 1.5 30B IQ3_S layout with Q4_K values, a Q6_K head
+and optional DFlash 2 Q4_K weights. Run one text slot on a single GPU.
+
+```sh
+python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --out muse.basalt
+python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --verify muse.basalt
+```
+
+Omit both occurrences of `--drafter` for a target-only pack. Verification repeats the layout changes, compares
+the tensor bytes, metadata and tokenizer with the source and checks all section hashes.
+
+The converter marks the pack with `museglimmer.gguf_native`. It preserves the quantized blocks.
+For the target Q and K projections it moves whole rows from adjacent rotary pairs to split halves.
+DFlash already uses split halves. Its feature projection becomes five matrices split at block boundaries.
+The target's constant Q and K factors are checked during conversion. The remaining F32 norms are
+already centered in GGUF and are loaded directly. The native prompt path processes up to 512 rows
+at a time with MMQ. Verification uses MMVQ with Q8_1 activations. For up to seven draft tokens
+plus the anchor use `--spec 8`. Omit the drafter and use `--spec 0` for plain decoding.

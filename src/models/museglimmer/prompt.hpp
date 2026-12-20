@@ -1,11 +1,13 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
-// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
+// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. GGUF uses MMQ with Q8_1 inputs. The release runs W4A4 on the FP4 block-scaled
 // tensor cores (prefill/fp4_dense.hpp) against the release's NVFP4 weights: the attention's activations rounded to NVFP4
 // with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
 // A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
 // the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
 // window and a chunk, so the chunk's keys go straight to their cells.
 #pragma once
+
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -74,6 +76,10 @@ private:
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    float *native_x_ = nullptr, *gate_ = nullptr, *up_ = nullptr;
+    void* q8_ = nullptr;
+    void quant_product(const Mat& w, const float* x, float* y, int64_t ld, int rows, cudaStream_t st);
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read

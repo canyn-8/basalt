@@ -3,7 +3,20 @@
 Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 1.5](../models/museglimmer.md). Pack:
 [model file](../model-file/museglimmer.md).
 
-## Summary
+## IQ3_S GGUF
+
+The text-only [GGUF layout](../model-file/museglimmer.md#text-only-iq3_s-gguf) retains the source IQ3_S matrices,
+Q4_K values, Q6_K head and optional Q4_K drafter projections. Its prompt and decode products use Q8_1 activations.
+The NVFP4 measurements below do not cover these separately quantized weights.
+
+On the [AtomicChat IQ3_S weights](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF),
+quality suite v2 against the published BF16 reference with INT8 KV and no drafting scored 322,164 assistant rows
+in 417 conversations. Mean KLD was 0.154482 ± 0.003598, top-1 agreement 88.07 ± 0.27% and the PPL ratio
+1.180194 ± 0.004835. The error bars use 2,000 conversation bootstrap samples. The scorer bounded missing
+non-target log probabilities by the lowest value in each top-256 row. This measures the combined difference
+from the reference, including any changes to the source weights before quantization.
+
+## NVFP4 summary
 
 - **The weights are Meta's NVFP4 release, bit for bit.** The converter's verify step rebuilds every release tensor from
   the pack and compares bytes ([model file](../model-file/museglimmer.md#metas-bits-unchanged)).

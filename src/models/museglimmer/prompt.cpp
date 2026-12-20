@@ -1,6 +1,7 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -36,14 +37,22 @@ struct PromptPath::Carve {
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
-    io_ = c.take<int32_t>(2 * C);
+    const size_t C = g.native ? kNativeChunk : kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    io_ = c.take<int32_t>(2 * kChunk);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
-    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
-    gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
-    wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
-    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+    if (g.native) {
+        native_x_ = c.take<float>(C * E);
+        gate_ = c.take<float>(C * F);
+        up_ = c.take<float>(C * F);
+        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, F));
+    } else {
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+        gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+        wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);
+    }
+    if (!g.native) blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
     if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
 }
@@ -85,6 +94,10 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;
+    }
+    if (m.geo().native) {
+        mmq_ = std::make_unique<prefill::mmq::Context>();
+        return unpark(err);
     }
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
@@ -165,14 +178,36 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    if (g.native) native_embed(em, io_, rows, g.rms_eps, x_, st);
+    else embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+}
+
+// A single dense matrix in the shared MMQ path. Null indices keep the prompt in input order.
+void PromptPath::quant_product(const Mat& w, const float* x, float* y, int64_t ld, int rows, cudaStream_t st) {
+    if (x) prefill::mmq::quantize(x, nullptr, q8_, w.type, w.K, w.K, rows, st);
+    prefill::mmq::Product p;
+    p.w = w.w;
+    p.type = w.type;
+    p.w_rows = w.rows;
+    p.w_cols = w.K;
+    p.expert_bytes = prefill::mmq::matrix_bytes(w.type, w.rows, w.K);
+    p.n = 1;
+    p.xq = q8_;
+    p.total_rows = p.max_rows = rows;
+    p.dst = y;
+    p.ld_dst = ld;
+    mmq_->run(p, st);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    if (w.native) {
+        bk::to_f32(static_cast<const uint16_t*>(act), native_x_, rows * w.K, st);
+        return quant_product(w, native_x_, y, ld, rows, st);
+    }
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
@@ -196,7 +231,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
-    const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+    const auto attn_input = [&](int l) {
+        if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, native_x_, rows, E, g.rms_eps, st);
+        else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
+    };
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -209,7 +247,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerShape& s = w.sh;
         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
         // rounded to NVFP4 with per-token scales
-        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        if (g.native) {
+            quant_product(w.q, native_x_, qg_, QG, rows, st);
+            quant_product(w.qgate, nullptr, qg_ + qd, QG, rows, st);
+            quant_product(w.k, nullptr, qg_ + 2 * qd, QG, rows, st);
+            quant_product(w.v, native_x_, qg_ + 2 * qd + kd, QG, rows, st);
+        } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -220,20 +263,30 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
-        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
-        // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
-        // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
-        fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        if (g.native) {
+            quant_product(w.o, att_, tmp_, E, rows, st);
+            add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+            bk::rms_norm_rows(x_, w.ffn_norm, native_x_, rows, E, g.rms_eps, st);
+            quant_product(w.gate, native_x_, gate_, F, rows, st);
+            quant_product(w.up, nullptr, up_, F, rows, st);
+            prefill::mmq::swiglu_clamped_quantize(gate_, up_, q8_, w.down.type, rows, F, 0.f, st, nullptr, true);
+            quant_product(w.down, nullptr, mlp_, E, rows, st);
+        } else {
+            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+            add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+            // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
+            // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
+            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         ffn_end(fe, rows, E, st);
-        if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        if (l + 1 < g.n_layers) attn_input(l + 1);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
