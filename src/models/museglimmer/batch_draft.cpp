@@ -65,7 +65,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
-        // the drafts each block offers: a lone block every one the window and the context take (its tree walks all B - 1
+        // the drafts each block offers: a lone block every one the window and the context take (the native head scores only reachable
         // rows); a block of a batch round's pass at most what its session asked (its share of the next round's rows: the
         // selector's walk picks draft j from the rows before it, so the first ones are those of the whole block)
         int kd[kernels::kWindowSegsMax], h0[kernels::kWindowSegsMax + 1] = {};
@@ -73,7 +73,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int i = act[a0 + (size_t) k];
             kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
             if (count > 1) kd[k] = std::min(kd[k], n[i]);
-            h0[k + 1] = h0[k] + (count == 1 ? B - 1 : kd[k]);
+            h0[k + 1] = h0[k] + (count == 1 && !g_.native ? B - 1 : kd[k]);
         }
         // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
         const int Rh = h0[S];
@@ -112,19 +112,19 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
             if (count == 1) {
-                // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
-                // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
-                // path on the tree's stream (a batch window takes the path)
-                bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+                // A tree of Rh + 1 nodes cannot use a depth past Rh. Keep the full attention block above.
+                // In a solo native window draft_end consumes the tree only.
+                bk::row_logprobs(d.hraw, Rh, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
                 cudaEventRecord(ds.tree_go, s);
                 cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
-                                   std::min(B, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
+                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, Rh,
+                                   std::min(Rh + 1, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
                                    d.tree_pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
                 cudaEventRecord(ds.tree_done, ds.tree_stream);
-                bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, ds.ids,
-                                   ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                if (!g_.native)
+                    bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, Rh, ds.ids,
+                                       ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
                 cudaStreamWaitEvent(s, ds.tree_done, 0);
             } else {
                 // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
@@ -133,8 +133,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                    ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             }
-            cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
-            cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+            if (count != 1 || !g_.native) {
+                cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+            }
             ds.pending = kd[k];
             if (count == 1) ds.tree_ready = true;
         }

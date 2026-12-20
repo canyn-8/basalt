@@ -26,6 +26,8 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
         bk::to_f32(static_cast<const uint16_t*>(bf16), b.x, (int64_t) rows * K, st);
         bk::quantize_q8_1_rows(b.x, rows, K, b.q8, st);
     }
+    if (!native_iq(m.type) && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
+    if (bk::iq3_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
     float* dst = N == ld ? y : b.tmp;
     for (int i = 0; i < rows; i += 8) {
         const auto* q = static_cast<const uint8_t*>(b.q8) + i * (K / 32) * 36;
