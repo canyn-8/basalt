@@ -39,12 +39,17 @@ struct PromptPath::Carve {
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
     const size_t C = g.native ? kNativeChunk : kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     io_ = c.take<int32_t>(2 * kChunk);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+    x_ = c.take<float>(C * E);
+    Carve ffn = c;
+    tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     if (g.native) {
+        // On the same stream, attention and its residual add finish before gate/up.
+        // SwiGLU consumes both before down writes mlp_ and the drafter reuses tmp_ or mlp_.
+        gate_ = ffn.take<float>(C * F);
+        up_ = ffn.take<float>(C * F);
+        c.at = std::max(c.at, ffn.at);
         native_x_ = c.take<float>(C * E);
-        gate_ = c.take<float>(C * F);
-        up_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, F));
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
