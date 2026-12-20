@@ -93,8 +93,11 @@ that a flipped byte is refused.
 
 ## Text-only IQ3_S GGUF
 
-The native GGUF path supports the Muse Glimmer 1.5 30B IQ3_S layout with Q4_K values, a Q6_K head
-and optional DFlash 2 Q4_K weights. Run one text slot on a single GPU.
+The native GGUF path supports the Muse Glimmer 1.5 30B layout used by AtomicChat's
+`Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf`. It requires IQ3_S embeddings and projections,
+Q4_K attention value projections and a Q6_K output head. The converter checks each tensor.
+Unsloth's UD-IQ3_M, UD-IQ3_XXS and UD-Q3_K_XL variants use different layouts and are unsupported.
+A matching DFlash 2 Q4_K drafter is optional. Run one text slot on a single GPU.
 
 ```sh
 python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --out muse.basalt

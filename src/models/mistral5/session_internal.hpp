@@ -62,8 +62,9 @@ struct Work {
 };
 
 struct PromptBuffers;
-/// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers* bufs, uint64_t* bytes);
+/// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
+uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
@@ -148,9 +149,13 @@ public:
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_trim(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;

@@ -147,10 +147,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-        gdp_gram(w.conv, ab, lab, rows, s, stream_);
-        gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
+        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
     mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
@@ -247,8 +246,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        prompt_->latent(w.lat, rows, stream_);
-        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows, ids);

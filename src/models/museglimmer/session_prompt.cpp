@@ -5,9 +5,10 @@
 
 namespace basalt::models::museglimmer {
 
-// A prompt read in pieces of the canonical grid (each ends at the next chunk boundary or the prompt end): a
-// piece of more rows than a decode window runs the prompt path, a shorter one decode windows, so a prompt's rows take
-// the same arithmetic in one call or one call a piece. A piece read beside batch windows (r.beside, on a worker thread)
+// A prompt read in pieces of the canonical grid (each ends at the next multiple of the chunk size of the absolute position): a
+// piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
+// so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
+// (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -27,7 +28,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int64_t at = r.pos + t0;
         const int step = g_.native ? kNativeChunk : kChunk;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / step + 1) * step - at);
-        if (n > kRows) {   // the prompt path
+        if ((at + n - 1) % step >= kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
