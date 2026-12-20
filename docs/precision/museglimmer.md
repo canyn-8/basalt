@@ -10,12 +10,20 @@ The prompt path packs Q8_1 activations for the consuming matrix. The decode path
 The optional drafter keeps its Q4_K projections.
 The NVFP4 measurements below do not cover these separately quantized weights.
 
-On the [AtomicChat IQ3_S weights](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF),
-quality suite v2 against the published BF16 reference with INT8 KV and no drafting scored 322,164 assistant rows
-in 417 conversations. Mean KLD was 0.154482 ± 0.003598, top-1 agreement 88.07 ± 0.27% and the PPL ratio
-1.180194 ± 0.004835. The error bars use 2,000 conversation bootstrap samples. The scorer bounded missing
-non-target log probabilities by the lowest value in each top-256 row. This measures the combined difference
-from the reference, including any changes to the source weights before quantization.
+Quality suite v2 against the published BF16 reference scored 322,164 assistant rows in 417 conversations
+with INT8 KV and no drafting. Error bars use 2,000 conversation bootstrap samples. The scorer bounded missing
+non-target log probabilities by the lowest value in each top-256 row.
+
+| Source GGUF | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| Unsloth UD-IQ3_M | 0.059319 ± 0.001603 | 92.62 ± 0.18% | 1.064926 ± 0.001922 |
+| Unsloth UD-IQ3_XXS | 0.061923 ± 0.001669 | 92.46 ± 0.19% | 1.067824 ± 0.002009 |
+| AtomicChat IQ3_S | 0.154482 ± 0.003598 | 88.07 ± 0.27% | 1.180194 ± 0.004835 |
+
+On the same rows, [Unsloth UD-IQ3_M and UD-IQ3_XXS](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/ed6648bec6218743a833b54606b4ab8a6fce0d87)
+differ by −0.002605 ± 0.000192 mean KLD and +0.169 ± 0.029 percentage points of top-1 agreement
+(M minus XXS, paired bootstrap). The [AtomicChat IQ3_S weights](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF)
+can differ before quantization, so that row measures the combined difference from the reference.
 
 ## NVFP4 summary
 
