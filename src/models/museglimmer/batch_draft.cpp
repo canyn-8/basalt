@@ -73,7 +73,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int i = act[a0 + (size_t) k];
             kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
             if (count > 1) kd[k] = std::min(kd[k], n[i]);
-            h0[k + 1] = h0[k] + (count == 1 && !g_.native ? B - 1 : kd[k]);
+            h0[k + 1] = h0[k] + (count == 1 && !m_.cut().split() && !g_.native ? B - 1 : kd[k]);
         }
         // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
         const int Rh = h0[S];
@@ -111,7 +111,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             Session& x = *ss[act[a0 + (size_t) k]];
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
-            if (count == 1) {
+            if (count == 1 && !m_.cut().split()) {
                 // A tree of Rh + 1 nodes cannot use a depth past Rh. Keep the full attention block above.
                 // In a solo native window draft_end consumes the tree only.
                 bk::row_logprobs(d.hraw, Rh, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
@@ -138,7 +138,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             }
             ds.pending = kd[k];
-            if (count == 1) ds.tree_ready = true;
+            if (count == 1 && !m_.cut().split()) ds.tree_ready = true;
         }
     }
     cudaEventRecord(sh.draft_done, s);
