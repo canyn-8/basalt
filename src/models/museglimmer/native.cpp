@@ -40,11 +40,10 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
         throw std::runtime_error("museglimmer: cannot assemble native projection");
 }
 
-void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, float* h, int rows, cudaStream_t st) {
+void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, int rows, cudaStream_t st) {
     auto& b = *gate.native;
     native_product(gate, bf16, b.gate, gate.rows, rows, st);
     native_product(up, nullptr, b.up, up.rows, rows, st);
-    if (act) bk::swiglu_bf16(b.gate, b.up, act, rows, gate.rows, gate.rows, st);
-    else bk::swiglu_scaled(b.gate, b.up, nullptr, nullptr, h, rows, gate.rows, gate.rows, st);
+    bk::swiglu_bf16(b.gate, b.up, act, rows, gate.rows, gate.rows, st);
 }
 }  // namespace basalt::models::museglimmer

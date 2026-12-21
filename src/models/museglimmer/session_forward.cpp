@@ -183,7 +183,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
         if (w.gate.native) {
-            native_glu(w.gate, w.up, x.act, x.act_h, nullptr, rows, st);
+            native_glu(w.gate, w.up, x.act, x.act_h, rows, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
@@ -231,7 +231,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
-        const size_t n = (size_t) kRows * history_len_;
+        const size_t n = (size_t) m_.verify_rows() * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
             d_hist_ = (int32_t*) alloc(n * 4, ok);

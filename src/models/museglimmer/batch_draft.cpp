@@ -2,7 +2,7 @@
 // passes of as many blocks as the shared scratch's rows hold (the slots of a batch round), each block reading its own
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
 // the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
-// draft_begin, which also walks the block's best-first tree for a solo window (tree_window).
+// draft_begin, which walks the block's best-first tree for a solo window (tree_window).
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -49,6 +49,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a]]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
+    const bool tree = count == 1 && !m_.cut().split();
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
@@ -73,7 +74,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int i = act[a0 + (size_t) k];
             kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
             if (count > 1) kd[k] = std::min(kd[k], n[i]);
-            h0[k + 1] = h0[k] + (count == 1 && !m_.cut().split() && !g_.native ? B - 1 : kd[k]);
+            h0[k + 1] = h0[k] + (tree && !g_.native ? B - 1 : kd[k]);
         }
         // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
         const int Rh = h0[S];
@@ -83,9 +84,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (em.native) native_embed(em, d.tok, R, 0.f, d.x, s);
             else embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
             spec::dflash2::Scratch<float> sc;
-            sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
-            sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
+            sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
+            sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -96,7 +97,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
-            product(sh, hm, d.hraw, hm.rows, Rh, d.act, s);
+            product(sh, hm, sh.hraw, hm.rows, Rh, d.act, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -107,38 +108,25 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, d.act, Rh, sh.ws, s);
         }
-        for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
-            Session& x = *ss[act[a0 + (size_t) k]];
-            DraftState& ds = *x.ds_;
-            const int64_t row = h0[k];   // the block's first draft row among the head's rows
-            if (count == 1 && !m_.cut().split()) {
-                // A tree of Rh + 1 nodes cannot use a depth past Rh. Keep the full attention block above.
-                // In a solo native window draft_end consumes the tree only.
-                bk::row_logprobs(d.hraw, Rh, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
-                cudaEventRecord(ds.tree_go, s);
-                cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, Rh,
-                                   std::min(Rh + 1, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
-                                   d.tree_pairs);
-                cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
-                cudaEventRecord(ds.tree_done, ds.tree_stream);
-                if (!g_.native)
-                    bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, Rh, ds.ids,
-                                       ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
-                cudaStreamWaitEvent(s, ds.tree_done, 0);
+        for (int k = 0; k < S; ++k) {
+            DraftState& ds = *ss[act[a0 + (size_t) k]]->ds_;
+            const int64_t row = h0[k];
+            const int depth = h0[k + 1] - h0[k];
+            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
+                             d.lp_scratch, s, m_.head().rows);
+            if (tree) {
+                // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
+                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
+                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+                cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
-                // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
-                bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
-                                 d.lp_scratch, s, m_.head().rows);
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                                   ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
-            }
-            if (count != 1 || !g_.native) {
-                cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
-                cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+                                   ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }
             ds.pending = kd[k];
-            if (count == 1 && !m_.cut().split()) ds.tree_ready = true;
+            ds.tree_ready = tree;
         }
     }
     cudaEventRecord(sh.draft_done, s);
