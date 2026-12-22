@@ -114,17 +114,21 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     wg::gemm(c, act, rows, x.ws, st);
 }
 
+void Session::embed(Shared& x, int rows) {
+    const int E = g_.n_embd;
+    const Mat& em = m_.embedding();
+    if (em.native) native_embed(em, x.io, rows, g_.rms_eps, x.x, stream_);
+    else embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
+    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+}
+
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). GGUF products quantize the packed activations to Q8_1.
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
-    const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
-    const Mat& em = m_.embedding();
-    if (em.native) native_embed(em, tok, rows, g_.rms_eps, x.x, stream_);
-    else embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    embed(x, rows);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);

@@ -3,6 +3,7 @@
 // reserve and margin, the cut model::split_cut takes from them, and which card runs a layer.
 #include "models/museglimmer/split.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "models/museglimmer/model.hpp"
@@ -63,6 +64,22 @@ int main() {
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
+
+    // Native GGUF matrices share one allocation and projection workspace on each logical card.
+    {
+        Pack gguf;
+        gguf.geo = p.geo;
+        gguf.geo.native = true;
+        gguf.geo.n_ff = 19968;
+        const auto spec = split_spec_of(gguf, 4096, KvType::F16, c, 3000, 200, kSplitMargin);
+        const uint64_t work = basalt::core::cuda_malloc_bytes(5ull * kRows * 19968 * sizeof(float));
+        check(spec.fixed[0] == 3200 + work && spec.fixed[1] == 200 + work, "native projection scratch on both cards");
+        check(cut.weight_card("blk.2.attn_gate.weight") == 0 && cut.weight_card("blk.3.ffn_down.weight") == 1 &&
+              cut.weight_card("blk.3.ffn_down") == 1 && one.weight_card("blk.3.ffn_down.weight") == 0,
+              "GGUF allocation and matrix lookup follow the same cut");
+        check(cut.weight_card("token_embd.weight") == 0 && cut.weight_card("output.weight") == 0 &&
+              cut.weight_card("dflash.blk.3.attn_v.weight") == 0, "non-target matrices stay on the main card");
+    }
 
     // STQ dense split & scratch sizing checks (CPU only).
     {

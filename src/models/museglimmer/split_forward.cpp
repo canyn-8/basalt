@@ -52,7 +52,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         cd.sh = std::make_unique<Shared>();
-        if (!cd.sh->init(m, rows, false, err, false) || !cd.sh->prompt.init(m, err)) {
+        if (!cd.sh->init(m, rows, false, err, false) || !cd.sh->prompt.init(m, err, true)) {
             err = "CUDA" + std::to_string(cd.dev) + ": " + err;
             return false;
         }
@@ -122,9 +122,7 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
     const int64_t n = (int64_t) rows * E;
     {
         bk::PdlScope pdl(true, true);
-        const Mat& em = m_.embedding();
-        embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+        embed(x, rows);
         layers(x, 0, m_.cut().end(0), rows, full_keys, stream_);
     }
     const SplitShared::Hand& h = sp.into[1];
@@ -242,7 +240,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         cudaStreamWaitEvent(cd.stream, before.done, 0);
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        if (m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {
+        if (g_.native || m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {
             cudaMemcpyPeerAsync(p.xn_rows(), cd.dev, prev->xn_rows(), before.dev, (size_t) n * E * 4, cd.stream);
         } else {
             cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);

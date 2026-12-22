@@ -220,6 +220,7 @@ private:
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
+    void embed(Shared& x, int rows);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st

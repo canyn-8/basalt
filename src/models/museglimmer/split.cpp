@@ -3,6 +3,7 @@
 
 #include "models/museglimmer/model.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -29,14 +30,20 @@ int CardCut::card_of(int l) const {
     return c;
 }
 
+static int block_layer(const std::string& name) { return name.starts_with("blk.") ? std::atoi(name.c_str() + 4) : -1; }
+
+int CardCut::weight_card(const std::string& name) const {
+    const int l = block_layer(name);
+    return l < 0 ? 0 : card_of(l);
+}
+
 model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, const model::GpuCards& cards, uint64_t main_fixed,
                                uint64_t card_fixed, uint64_t reserve) {
     const Geometry& g = pack.geo;
     model::SplitSpec s;
     s.layer.assign((size_t) g.n_layers, 0);
     for (const auto& [name, t] : pack.tensors) {
-        if (name.rfind("blk.", 0) != 0) continue;
-        const int l = std::atoi(name.c_str() + 4);
+        const int l = block_layer(name);
         if (l >= 0 && l < g.n_layers) s.layer[(size_t) l] += t.bytes;
     }
     for (int l = 0; l < g.n_layers; ++l) {
@@ -44,7 +51,7 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         s.layer[(size_t) l] += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
-        s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
+        s.fixed.push_back(card_fixed + core::cuda_malloc_bytes(native_work_bytes(g)) + (i == 0 ? main_fixed : 0));
         const uint64_t keep = kSplitMargin + (i == 0 ? reserve : 0);
         const uint64_t free = cards.cards[i].free;
         s.room.push_back(free > keep ? free - keep : 0);
@@ -166,7 +173,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
     floor_shape_ = floor_shapes_[0];
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards; context %lld x %d sessions",
-                      (double) weight_bytes_ / (double) (1ull << 30), pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
+                      (double) weight_bytes_ / (double) (1ull << 30), g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
                       cut_.cards(), (long long) ctx_, n_sess);
     return {};
 }
@@ -200,7 +207,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         model::CardMemory& m = p.cards[i];
         m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : 0) + kSplitMargin;
         const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n, draft, pack.has_stq) : later_card_bytes(g, n, draft, pack.has_stq);
-        m.workspace = std::min(ws, m.weights);
+        m.workspace = std::min(ws + core::cuda_malloc_bytes(native_work_bytes(g)), m.weights);
         m.weights -= m.workspace;
     }
     p.host.available = ask.host_available;

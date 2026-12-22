@@ -91,11 +91,14 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
 
-## Text-only IQ3 GGUF
+## Text-only GGUF
 
-Run one text slot on a single GPU. The converter checks shapes and types per tensor. The supported
-Muse Glimmer 1.5 30B targets are
+Run one text slot on one GPU or split the layers with `--gpu 0,1 --gpu-mode split`. The converter checks
+each tensor's shape and type. Supported Muse Glimmer 1.5 30B targets include
 
+- [Q4_K_M](https://huggingface.co/Jackrong/Muse-Glimmer-1.5-30B-Uncensored-GGUF/tree/f383166907852adc3763f1b53001ab39b32d0797)
+  with Q4_K embeddings and attention gates, a Q6_K output head and a mix of Q4_K and Q6_K for the
+  attention value and feed-forward down projections.
 - AtomicChat IQ3_S with IQ3_S embeddings, Q4_K values and a Q6_K output head.
 - [Unsloth UD-IQ3_M and UD-IQ3_XXS](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
   with Q4_K embeddings and output head. The projections mix Q4_K, Q5_K, IQ3_S and IQ3_XXS.

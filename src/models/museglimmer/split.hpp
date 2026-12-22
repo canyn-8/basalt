@@ -29,6 +29,7 @@ struct CardCut {
     int begin(int card) const { return first[(size_t) card]; }
     int end(int card) const { return card + 1 < cards() ? first[(size_t) card + 1] : n_layers; }
     int card_of(int l) const;
+    int weight_card(const std::string& name) const;   ///< target blocks follow their layer, other matrices stay on card 0
     int device_of(int card) const { return devices[(size_t) card]; }
 };
 

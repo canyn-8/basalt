@@ -31,7 +31,7 @@ struct Mat;
 class PromptPath {
 public:
     ~PromptPath();
-    bool init(const MuseGlimmerModel& m, std::string& err);
+    bool init(const MuseGlimmerModel& m, std::string& err, bool later_card = false);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch when `has_stq`).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
@@ -61,12 +61,12 @@ public:
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
-    /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
-    /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
+    /// in x_rows(). A cut passes the residual in x_rows() and the next attention input in xn_rows() (GGUF or STQ)
+    /// or a4_rows() and gs_rows() (NVFP4).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
+    float* xn_rows() const { return native_x_ ? native_x_ : tmp_; }   ///< the next GGUF or STQ layer's normed input (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 

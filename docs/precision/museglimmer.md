@@ -3,10 +3,12 @@
 Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 1.5](../models/museglimmer.md). Pack:
 [model file](../model-file/museglimmer.md).
 
-## IQ3 GGUF
+## GGUF
 
-The text-only [GGUF layout](../model-file/museglimmer.md#text-only-iq3-gguf) keeps each matrix in its original GGML type.
+The text-only [GGUF layout](../model-file/museglimmer.md#text-only-gguf) keeps each matrix in its original GGML type.
 The prompt path packs Q8_1 activations for the consuming matrix. The decode path uses standard Q8_1 rows.
+At a layer split, prompt processing passes the residual and normalized input in FP32. Decode passes the
+FP32 residual and the BF16 input that the next card quantizes to Q8_1.
 The optional drafter keeps its Q4_K projections.
 The NVFP4 measurements below do not cover these separately quantized weights.
 

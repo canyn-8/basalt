@@ -1,4 +1,4 @@
-// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
+// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: each layer's weights on its card as the release stores them
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), or the GGUF matrices in their GGML blocks. Both paths load norms as fp32 factors.
 #pragma once
@@ -46,6 +46,8 @@ struct NativeWork {
     float *x = nullptr, *gate = nullptr, *up = nullptr, *tmp = nullptr;
     void* q8 = nullptr;
 };
+
+constexpr uint64_t native_work_bytes(const Geometry& g) { return g.native ? 5ull * kRows * g.n_ff * sizeof(float) : 0; }
 
 // The I-quants use the IQ dot products. K-quants use the native MMVQ adapter.
 constexpr bool native_iq(int type) { return type == 18 || type == 21 || type == 22; }  // IQ3_XXS, IQ3_S, IQ2_S
@@ -136,9 +138,12 @@ public:
     uint64_t position_bytes(int card = -1) const;
 
 private:
-    NativeWork native_;
-    uint8_t* blocks_ = nullptr;
-    uint64_t blocks_left_ = 0;
+    struct NativeCard {
+        NativeWork work;
+        uint8_t* blocks = nullptr;
+        uint64_t left = 0;
+    };
+    std::vector<NativeCard> native_;   ///< one slab and one projection workspace per logical card
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);

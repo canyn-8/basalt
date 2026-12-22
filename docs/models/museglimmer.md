@@ -11,8 +11,8 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
-For text on one GPU with one session, the [IQ3 GGUF conversion](../model-file/museglimmer.md#text-only-iq3-gguf)
-also accepts a matching Q4_K DFlash 2 drafter. The two layouts use different weights and arithmetic.
+The [GGUF conversion](../model-file/museglimmer.md#text-only-gguf) supports IQ3 and Q4_K_M targets with an
+optional Q4_K DFlash 2 drafter. Run one text session on one GPU or use `--gpu-mode split` across GPUs.
 
 ### STQ packs
 
