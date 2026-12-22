@@ -141,9 +141,10 @@ with its time in the prompt, each 2 x 2 square of its patches averaged as the re
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
 cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
 room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
-`--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
-`--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
-with fp16 cells), or two 16 GB cards for the pack.
+`--gpu-share` divides by the shares instead. For NVFP4 the split's tokens and logits are bitwise those of one card
+at every `--kv` ([several GPUs](../architecture/multi-gpu.md)). For Q4_K_M GGUF, automatic and fixed splits
+gave bitwise-identical logits over 64 decode steps with INT8 KV. A split can fit a longer context (1,048,576
+positions with fp16 cells) or spread the pack over two 16 GB cards.
 
 ## Chat
 
