@@ -104,10 +104,6 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
 
-From a Muse Glimmer 1.5 text GGUF (tools/convert/museglimmer_gguf.py)
-  --gguf FILE        IQ3_S or mixed UD-IQ3_M / UD-IQ3_XXS weights, preserving GGML blocks
-  --drafter FILE     optional matching DFlash 2 Q4_K GGUF. Supply the same files to --verify
-
 From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)
   --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-NVFP4: every NVFP4 matrix (projections, embedding, head) keeps its
                      codes and scales as NVFP4_PLANES, an attention layer's q, gate, k and v as one matrix; norms F32;
@@ -115,6 +111,11 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
   --drafter DIR      Meta's DFlash 2 drafter for it (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) as dflash.*
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
+  A BF16 checkpoint of the model (meta-models/Muse-Glimmer-1.5-30B or a tune of it; config.json names no quantization)
+  becomes an 8-bit pack: every text matrix rounded to MXFP8 (type 46, scales computed as for Mistral 5), norms BF16.
+  --vision-from DIR  with a BF16 checkpoint: the vision tower taken from the NVFP4 release in DIR, every byte as
+                     released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
+                     --vision-from DIR
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -589,21 +590,11 @@ def checkpoint_model_type(d: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
-def convert_muse_gguf(a, ap):
-    import museglimmer_gguf
-    try:
-        museglimmer_gguf.build(a)
-    except (KeyError, ValueError, OSError, S.ConvertError) as exc:
-        ap.error(str(exc))
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
-                    help="with --checkpoint or --gguf: the drafter and vision projector come from this .basalt; everything "
-                         "else from the checkpoint or the GGUF")
-    ap.add_argument("--gguf", action="append", metavar="FILE",
-                    help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+                    help="take drafter and vision projector from this .basalt, all other weights from --checkpoint or --gguf")
+    ap.add_argument("--gguf", action="append", metavar="FILE", help="GGUF shard 1 (auto-find siblings) or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
@@ -630,6 +621,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-checkpoint-mtp", action="store_true",
+                    help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
                          "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "
@@ -690,11 +683,13 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="PATH", help="with a Muse Glimmer GGUF: a DFlash 2 Q4_K GGUF; with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="PATH", help="with Muse Glimmer IQ3 --gguf: a DFlash 2 Q4_K GGUF; with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
+    ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
+                    "vision tower the 8-bit pack carries, byte for byte")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -711,11 +706,21 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
+    if a.vision_from and not Path(a.vision_from).is_dir():
+        ap.error(f"missing input: {a.vision_from}")
+    if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
+        ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.no_checkpoint_mtp:
+        if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
+            ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")
+        model_type = checkpoint_model_type(Path(a.checkpoint))
+        if model_type not in Q4.TEXT_TYPES or model_type in Q4.DENSE_TYPES:
+            ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -800,11 +805,12 @@ def main():
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
-            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse "
+                     "Glimmer pack)")
         try:
             if glimmer:
                 import verify_museglimmer
-                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter)
+                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, a.vision_from)
             else:
                 import verify_mistral5
                 ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
@@ -815,7 +821,8 @@ def main():
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
         if source_architecture(Path(a.gguf[0])) == "muse-glimmer":
-            return convert_muse_gguf(a, ap)
+            import museglimmer_gguf
+            return museglimmer_gguf.convert(a, ap)
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers)
@@ -870,7 +877,7 @@ def main():
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
+                     "--ple-q, --head-i8, --expert-stats, --no-checkpoint-mtp and the --dense-i8 options)")
         if a.head_i8 and not qwen4:
             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():
@@ -891,7 +898,7 @@ def main():
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --name, --workers and --force")
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return
@@ -950,7 +957,8 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch == "muse-glimmer":
-        return convert_muse_gguf(a, ap)
+        import museglimmer_gguf
+        return museglimmer_gguf.convert(a, ap)
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")
