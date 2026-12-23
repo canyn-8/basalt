@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/vision/video.hpp"
 
 namespace basalt::models::museglimmer {
@@ -30,7 +31,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int step = g_.native ? kNativeChunk : kChunk;
+        const int step = prompt_chunk(g_);
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / step + 1) * step - at);
         if ((at + n - 1) % step >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
@@ -54,8 +55,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
-            const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
-            body(n, 0, keys, logits_);
+            stage(r.tokens + t0, n, at, nullptr);
+            body(n, 0, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
@@ -74,6 +75,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
 }
@@ -87,10 +89,12 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+    const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
+    enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
+                        if (drop_graphs) clear_graphs();
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
-                        cudaMemGetInfo(&free_b, &total_b);
+                        core::gpu_mem_info(&free_b, &total_b);
                         if (free_b >= want + spare) return true;
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
@@ -161,7 +165,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
-        const int step = g_.native ? kNativeChunk : kChunk;
+        const int step = prompt_chunk(g_);
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / step + 1) * step - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
