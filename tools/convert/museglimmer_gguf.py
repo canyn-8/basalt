@@ -244,3 +244,10 @@ def build(a):
         raise
     S.publish_pack(partial, out, a.force)
     print(f"{len(parts)} tensors, {out.stat().st_size / 2**30:.3f} GiB -> {out}")
+
+
+def convert(a, ap):
+    try:
+        build(a)
+    except (KeyError, ValueError, OSError, S.ConvertError) as exc:
+        ap.error(str(exc))
