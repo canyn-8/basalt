@@ -8,7 +8,7 @@
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
-    python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --drafter DFLASH2_DIR [--drafter-hc-mean] --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
@@ -592,8 +592,7 @@ def checkpoint_model_type(d: Path) -> str | None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sections-from", metavar="PACK.basalt",
-                    help="take drafter and vision projector from this .basalt, all other weights from --checkpoint or --gguf")
+    ap.add_argument("--sections-from", metavar="PACK.basalt", help="supply the drafter and vision projector for --checkpoint or --gguf")
     ap.add_argument("--gguf", action="append", metavar="FILE", help="GGUF shard 1 (auto-find siblings) or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
@@ -683,11 +682,10 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="PATH", help="with Muse Glimmer IQ3 --gguf: a DFlash 2 Q4_K GGUF; with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
-                    "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
-                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
-                         "that section in place of PACK's")
+    ap.add_argument("--drafter", metavar="PATH", help="Muse Glimmer IQ3 --gguf takes a DFlash 2 Q4_K GGUF. "
+                    "For --checkpoint, use a DFlash2DraftModel directory (qwen35) or Google's assistant (gemma4). "
+                    "For qwen4exp, --into adds a Q8_0 DFlash 2 section and --splice PACK --out replaces it.")
+    ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
     ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
                     "vision tower the 8-bit pack carries, byte for byte")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
@@ -710,6 +708,8 @@ def main():
         ap.error(f"missing input: {a.vision_from}")
     if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
         ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    if a.drafter_hc_mean and not (a.drafter and a.into):
+        ap.error("--drafter-hc-mean goes with --drafter DIR --into a qwen4exp pack")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
