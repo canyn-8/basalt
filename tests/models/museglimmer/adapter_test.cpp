@@ -7,6 +7,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
@@ -85,6 +86,14 @@ int main(int argc, char** argv) {
             if (gg.get("museglimmer.gguf_native")) {
                 mg::Pack native;
                 check(mg::open_pack(pack, native, err) && native.geo.native, "the loader selects the GGUF layout");
+                model::MemoryAsk ask;
+                ask.cards.resize(1);
+                ask.req.paths.push_back(pack);
+                ask.req.adapters.emplace_back();
+                model::MemoryPlan plan;
+                a->plan_memory(ask, plan);
+                check(plan.why.find("--adapter: native GGUF") != std::string::npos,
+                      "the native path refuses adapters before reading their weights");
                 auto matrix = [&](const char* key, int type, uint64_t k, uint64_t n) {
                     const mg::TensorRef* t = native.find(key);
                     check(t && t->type == type && t->shape.size() == 2 && t->shape[0] == k && t->shape[1] == n, key);

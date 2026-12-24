@@ -93,8 +93,9 @@ that a flipped byte is refused.
 
 ## Text-only GGUF
 
-Run one text slot on one GPU or split the layers with `--gpu 0,1 --gpu-mode split`. The converter checks
-each tensor's shape and type. Supported Muse Glimmer 1.5 30B targets include
+Run one text slot on one GPU or split the layers with `--gpu 0,1 --gpu-mode split`. Native GGUF packs
+do not support `--adapter`. The converter checks each tensor's shape and type. Supported Muse Glimmer
+1.5 30B targets include
 
 - [Q4_K_M](https://huggingface.co/Jackrong/Muse-Glimmer-1.5-30B-Uncensored-GGUF/tree/f383166907852adc3763f1b53001ab39b32d0797)
   with Q4_K embeddings and attention gates, a Q6_K output head and a mix of Q4_K and Q6_K for the
