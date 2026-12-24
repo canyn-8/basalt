@@ -93,8 +93,8 @@ that a flipped byte is refused.
 
 ## Text-only IQ3 GGUF
 
-Run one text slot on a single GPU. The converter checks shapes and types per tensor. The supported
-Muse Glimmer 1.5 30B targets are
+Run one text slot on a single GPU. Native GGUF packs do not support `--adapter`. The converter checks
+shapes and types per tensor. The supported Muse Glimmer 1.5 30B targets are
 
 - AtomicChat IQ3_S with IQ3_S embeddings, Q4_K values and a Q6_K output head.
 - [Unsloth UD-IQ3_M and UD-IQ3_XXS](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
