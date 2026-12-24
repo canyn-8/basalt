@@ -43,6 +43,9 @@ struct NativeBlocks {
 };
 NativeBlocks native_blocks(const Pack& pack, bool draft, const CardCut& cut);
 
+/// Weight allocations independent of the layer cut, including the optional drafter.
+uint64_t split_main_weight_bytes(const Pack& pack, bool draft);
+
 /// Both cards can keep a global INT8 read across staging planes in the unused packed down input.
 /// Without that space, a later card can still expand a cache that fits in one pair of planes.
 enum class SplitStage { None, Whole, Slabs };

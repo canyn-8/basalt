@@ -1,4 +1,4 @@
-// src/models/museglimmer/placement.cpp - single-card NVFP4 layer slab packing and embedding placement decisions.
+// src/models/museglimmer/placement.cpp - weight allocations and embedding placement for one card or a layer split.
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -31,11 +31,53 @@ bool is_layer_nvfp4_proj_weight(const std::string& name) {
            name.ends_with(".ffn_down.weight");
 }
 
+// On a split the embedding, head and enabled drafter matrices share one block.
+struct NativeFixed {
+    uint64_t blocks = 0;
+    uint64_t separate = 0;
+};
+
+NativeFixed native_fixed(const Pack& pack, bool draft) {
+    NativeFixed fixed;
+    for (const auto& [name, t] : pack.tensors) {
+        if (name.starts_with("blk.") || (!draft && name.starts_with("dflash."))) continue;
+        if (const uint64_t bytes = native_matrix_bytes(t)) fixed.blocks += bytes;
+        else if (t.type == 0 || t.type == kTypeBF16) fixed.separate += core::cuda_malloc_bytes(t.bytes);
+    }
+    return fixed;
+}
+
 }  // namespace
 
 int CardCut::weight_card(const std::string& name) const {
     const int l = parse_blk_layer(name);
     return l < 0 ? 0 : card_of(l);
+}
+
+NativeBlocks native_blocks(const Pack& pack, bool draft, const CardCut& cut) {
+    NativeBlocks bytes;
+    bytes.fixed = native_fixed(pack, draft).blocks;
+    if (cut.split()) bytes.layers.resize((size_t) cut.cards());
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("blk.")) continue;
+        if (cut.split()) bytes.layers[(size_t) cut.weight_card(name)] += native_matrix_bytes(t);
+        else bytes.fixed += native_matrix_bytes(t);
+    }
+    return bytes;
+}
+
+uint64_t split_main_weight_bytes(const Pack& pack, bool draft) {
+    const Geometry& g = pack.geo;
+    if (g.native) {
+        const auto fixed = native_fixed(pack, draft);
+        return core::cuda_malloc_bytes(fixed.blocks) + fixed.separate;
+    }
+    uint64_t n = 0;
+    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
+        if (const TensorRef* r = pack.find(t)) n += core::cuda_malloc_bytes(r->bytes);
+    if (draft) n += drafter_card_bytes(pack);
+    n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
+    return n;
 }
 
 LayerSlab make_layer_slab(const Geometry& g) {

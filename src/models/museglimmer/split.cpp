@@ -65,11 +65,7 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, uint64_t gran,
                           int rows, int64_t stage_cells, bool kv_host_vmm, int kv_stage_slots) {
     const Geometry& g = pack.geo;
-    uint64_t n = 0;
-    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
-        if (const TensorRef* r = pack.find(t)) n += core::cuda_malloc_bytes(r->bytes);
-    if (draft) n += drafter_card_bytes(pack);
-    n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
+    uint64_t n = split_main_weight_bytes(pack, draft);
     const size_t kv_stage = kv_host_vmm ? (size_t) stage_cells * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, rows, kv_host_vmm, kv_stage_slots, !vision);
     const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, kv_stage_slots);

@@ -484,6 +484,19 @@ int main() {
         check(native_blocks(gguf, false, cut).fixed == 1024 && native_blocks(gguf, false, one).fixed == 2560,
               "no drafter blocks without the drafter, one allocation without a split");
         check(!split_ahead(gguf, cut, true) && !split_ahead(gguf, cut, false), "GGUF keeps its prompt buffers");
+
+        // The main card's one fixed block crosses a page boundary only when the drafter is enabled.
+        matrix("token_embd.weight", 12, 3 * kMiB);
+        matrix("output.weight", 14, kMiB);
+        matrix("output_norm.weight", 0, 6656 * 4);
+        matrix("dflash.fc.0.weight", 12, kMiB + 1);
+        matrix("dflash.norm.weight", 0, 6656 * 4);
+        matrix("dflash.selector.pred", 30, 256);
+        gguf.tensors["dflash.selector.pred"].shape = {1, 128};
+        const uint64_t norm = basalt::core::cuda_malloc_bytes(6656 * 4);
+        check(split_main_weight_bytes(gguf, false) == 4 * kMiB + norm, "the embedding and head share one allocation");
+        check(split_main_weight_bytes(gguf, true) == 6 * kMiB + 2 * norm + 512,
+              "DFlash matrices join the main block but F32 and BF16 weights allocate separately");
     }
 
     Pack pack;

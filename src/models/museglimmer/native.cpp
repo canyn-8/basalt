@@ -30,17 +30,6 @@ static bool native_matrix(const std::string& name, int type) {
     return type == 12 || type == 13 || type == 21;  // attention Q, K and output
 }
 
-NativeBlocks native_blocks(const Pack& pack, bool draft, const CardCut& cut) {
-    NativeBlocks bytes;
-    if (cut.split()) bytes.layers.resize((size_t) cut.cards());
-    for (const auto& [name, t] : pack.tensors) {
-        if (!draft && name.starts_with("dflash.")) continue;
-        if (cut.split() && name.starts_with("blk.")) bytes.layers[(size_t) cut.weight_card(name)] += native_matrix_bytes(t);
-        else bytes.fixed += native_matrix_bytes(t);
-    }
-    return bytes;
-}
-
 bool MuseGlimmerModel::allocate_native_blocks(int c, uint64_t bytes) {
     load_dev_ = device_of(c);
     NativeCard& card = native_[(size_t) c];
