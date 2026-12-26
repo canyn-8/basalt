@@ -81,9 +81,9 @@ inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t r
 }
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
-// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+// the others in its unused projection matrix. GGUF has no such matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.geo.native || pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (!draft) return true;
     int taps = 0;
     for (int l : kTapLayers) taps += l >= cut.begin(1);
@@ -96,8 +96,15 @@ struct NativeWork {
     void* q8 = nullptr;
 };
 
+constexpr uint64_t native_work_bytes(const Geometry& g) { return g.native ? 5ull * kRows * g.n_ff * sizeof(float) : 0; }
+
 // The I-quants use the IQ dot products. K-quants use the native MMVQ adapter.
 constexpr bool native_iq(int type) { return type == 18 || type == 21 || type == 22; }  // IQ3_XXS, IQ3_S, IQ2_S
+
+// GGML matrices share a slab with 256-byte aligned starts. Factors are allocated separately.
+inline uint64_t native_matrix_bytes(const TensorRef& t) {
+    return native_iq(t.type) || (t.type >= 12 && t.type <= 14) ? (t.bytes + 255) & ~uint64_t(255) : 0;
+}
 
 /// An NVFP4 matrix in planes with a scale, MXFP8 blocks, or unmodified GGUF blocks with their type id.
 struct Mat {
@@ -108,8 +115,8 @@ struct Mat {
     NativeWork* native = nullptr;
 };
 
+std::string native_settings(const Geometry& g, const model::LoadRequest& req, size_t cards);
 /// Pass null for bf16 only to reuse the previous product's Q8_1 input, with the same K and row count.
-uint64_t native_bytes(const Pack& pack, bool draft);
 void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st);
 void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, int rows, cudaStream_t st);
 void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, float* out, cudaStream_t st);
@@ -304,11 +311,16 @@ public:
     uint64_t host_position_bytes(int card = -1) const;
 
 private:
-    NativeWork native_;
-    uint8_t* blocks_ = nullptr;
-    uint64_t blocks_left_ = 0;
+    struct NativeCard {
+        NativeWork work;
+        uint8_t* blocks = nullptr;
+        uint64_t left = 0;
+    };
+    std::vector<NativeCard> native_;   ///< one projection workspace per logical card, stable across split retries
     float* norm(const std::string& name, bool centered, std::string& err);
     model::Result allocate_native(const model::LoadRequest& req);
+    bool allocate_native_layers(std::string& err);
+    bool allocate_native_blocks(int c, uint64_t bytes);
     bool native_layer(const std::string& prefix, LayerWeights& w, core::LoadPlan& reads, int file, std::string& err);
     bool native_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     const uint8_t* matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err);

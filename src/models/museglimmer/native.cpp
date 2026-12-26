@@ -12,41 +12,58 @@
 namespace basalt::models::museglimmer {
 namespace bk = basalt::kernels;
 
-// Dense GGUF matrices keep their GGML block alignment inside one allocation.
-static uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
+std::string native_settings(const Geometry& g, const model::LoadRequest& req, size_t cards) {
+    if (!g.native) return {};
+    if (req.sessions > 1 || req.vision) return "native Muse Glimmer requires a single text slot";
+    if (cards > 1 && req.gpus.mode != program::GpuMode::Split) return "native Muse Glimmer requires --gpu-mode split on multiple cards";
+    return {};
+}
 
 static bool native_matrix(const std::string& name, int type) {
     if (name.starts_with("dflash.")) return type == 12;
     if (name == "token_embd") return type == 12 || type == 21;
     if (name == "output") return type == 12 || type == 14;
-    if (name.ends_with(".attn_gate")) return type == 18 || type == 21;
-    if (name.ends_with(".attn_v")) return type == 12 || type == 13;
-    if (name.ends_with(".ffn_down")) return type == 12 || type == 21;
+    if (name.ends_with(".attn_gate")) return type == 12 || type == 18 || type == 21;
+    if (name.ends_with(".attn_v")) return type == 12 || type == 13 || type == 14;
+    if (name.ends_with(".ffn_down")) return type == 12 || type == 14 || type == 21;
     if (name.ends_with(".ffn_gate") || name.ends_with(".ffn_up")) return type == 12 || native_iq(type);
     return type == 12 || type == 13 || type == 21;  // attention Q, K and output
 }
 
-uint64_t native_bytes(const Pack& pack, bool draft) {
-    uint64_t size = 0;
-    for (const auto& [name, t] : pack.tensors)
-        if ((draft || !name.starts_with("dflash.")) && (native_iq(t.type) || (t.type >= 12 && t.type <= 14)))
-            size += aligned_matrix(t.bytes);
-    return size;
+bool MuseGlimmerModel::allocate_native_blocks(int c, uint64_t bytes) {
+    load_dev_ = device_of(c);
+    NativeCard& card = native_[(size_t) c];
+    card.left = bytes;
+    card.blocks = (uint8_t*) device_buf(bytes);
+    return card.blocks != nullptr;
 }
 
 model::Result MuseGlimmerModel::allocate_native(const model::LoadRequest& req) {
     const auto& g = pack_.geo;
-    if (req.sessions > 1 || req.gpus.cards.size() > 1 || req.vision)
-        return {model::Status::Error, "native Muse Glimmer requires a single text slot and one card"};
-    const size_t bytes = (size_t) kRows * g.n_ff * sizeof(float);
-    auto* p = (float*) device_buf(5 * bytes);
-    if (!p) return {model::Status::Error, "no space for the native projection scratch"};
-    const size_t n = bytes / sizeof(float);
-    native_ = {p, p + n, p + 2 * n, p + 3 * n, p + 4 * n};
-    blocks_left_ = native_bytes(pack_, req.draft);
-    blocks_ = (uint8_t*) device_buf(blocks_left_);
-    if (!blocks_) return {model::Status::Error, "not enough VRAM for native weight blocks"};
+    if (!g.native) return {};
+    // Mat keeps a pointer to its card's work for the lifetime of the model.
+    native_.resize((size_t) cut_.cards());
+    const size_t n = (size_t) kRows * g.n_ff;
+    for (int c = 0; c < cut_.cards(); ++c) {
+        load_dev_ = device_of(c);
+        auto* p = (float*) device_buf(native_work_bytes(g));
+        if (!p) return {model::Status::Error, "no space for the native projection scratch"};
+        native_[(size_t) c].work = {p, p + n, p + 2 * n, p + 3 * n, p + 4 * n};
+    }
+    if (!allocate_native_blocks(0, native_blocks(pack_, req.draft, cut_).fixed))
+        return {model::Status::Error, "not enough VRAM for native weight blocks"};
     return {};
+}
+
+bool MuseGlimmerModel::allocate_native_layers(std::string& err) {
+    const NativeBlocks bytes = native_blocks(pack_, flags_.draft, cut_);
+    for (int c = 0; c < cut_.cards(); ++c) {
+        if (!allocate_native_blocks(c, bytes.layers[(size_t) c])) {
+            err = "not enough VRAM for native layer blocks";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool MuseGlimmerModel::native_layer(const std::string& b, LayerWeights& w, core::LoadPlan& reads, int file, std::string& err) {
@@ -70,14 +87,15 @@ bool MuseGlimmerModel::native_mat(const std::string& name, int64_t rows, int64_t
         err = name + ": invalid native matrix";
         return false;
     }
-    const uint64_t bytes = aligned_matrix(t->bytes);
-    if (bytes > blocks_left_) {
+    const uint64_t bytes = native_matrix_bytes(*t);
+    NativeCard& card = native_[(size_t) cut_.weight_card(name)];
+    if (bytes > card.left) {
         err = "matrix exceeds native weight allocation";
         return false;
     }
-    auto* p = blocks_;
-    blocks_ += bytes;
-    blocks_left_ -= bytes;
+    auto* p = card.blocks;
+    card.blocks += bytes;
+    card.left -= bytes;
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
@@ -85,7 +103,7 @@ bool MuseGlimmerModel::native_mat(const std::string& name, int64_t rows, int64_t
     it.dev = p;
     it.device = load_dev_;
     reads.add(it);
-    m = {p, nullptr, rows, K, type, &native_};
+    m = {p, nullptr, rows, K, type, &card.work};
     weight_bytes_ += t->bytes;
     return true;
 }

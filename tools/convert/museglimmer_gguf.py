@@ -1,4 +1,4 @@
-"""Preserve Muse Glimmer 1.5 IQ3 GGUF blocks and optional DFlash 2 Q4_K blocks."""
+"""Preserve Muse Glimmer 1.5 GGUF blocks and optional DFlash 2 Q4_K blocks."""
 import json
 from pathlib import Path
 import tempfile
@@ -35,9 +35,9 @@ def check_tensors(src, draft=False):
     # GGML types per matrix, independent of the file name. The drafter remains Q4_K.
     kv = 1024 if draft else 256
     qk = (12,) if draft else (12, 13, 21)
-    value = (12,) if draft else (12, 13)
+    value = (12,) if draft else (12, 13, 14)
     gate_up = (12,) if draft else (12, 18, 21, 22)
-    down = (12,) if draft else (12, 21)
+    down = (12,) if draft else (12, 14, 21)
     layers = {
         "attn_q.weight": (qk, h, 4096), "attn_k.weight": (qk, h, kv), "attn_v.weight": (value, h, kv),
         "attn_output.weight": (qk, 4096, h), "ffn_gate.weight": (gate_up, h, f), "ffn_up.weight": (gate_up, h, f),
@@ -54,7 +54,7 @@ def check_tensors(src, draft=False):
             layers[group + "_conv_proj.weight"] = (30, h, h // 4)
     else:
         expected.update({"token_embd.weight": ((12, 21), h, vocab), "output.weight": ((12, 14), h, vocab)})
-        layers.update({"attn_gate.weight": ((18, 21), h, 4096), "post_attention_norm.weight": (0, h),
+        layers.update({"attn_gate.weight": ((12, 18, 21), h, 4096), "post_attention_norm.weight": (0, h),
                        "post_ffw_norm.weight": (0, h)})
     for i in range(5 if draft else 52):
         expected.update({f"blk.{i}.{key}": value for key, value in layers.items()})
@@ -126,7 +126,7 @@ def verify(path, table, parts, kv, files):
 def build(a):
     if (len(a.gguf) != 1 or a.mmproj or a.sections_from or a.checkpoint or a.nvfp4 or a.head or a.mtp_source
             or a.dspark or a.dflash2 or a.draft_vocab or a.mtp_dense or a.hf_dir or (a.verify and a.dry_run)):
-        raise ValueError("expected a single Muse Glimmer IQ3 GGUF and optional --drafter GGUF")
+        raise ValueError("expected a single Muse Glimmer GGUF and optional --drafter GGUF")
     src = GGUFFile(a.gguf[0])
     if src.metadata["general.architecture"] != "muse-glimmer":
         raise ValueError("expected a muse-glimmer GGUF")

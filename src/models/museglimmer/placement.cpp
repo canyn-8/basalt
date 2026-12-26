@@ -1,4 +1,4 @@
-// src/models/museglimmer/placement.cpp - per-layer slab packing (NVFP4/STQ) and single-card embedding placement decisions.
+// src/models/museglimmer/placement.cpp - weight allocations and embedding placement for one card or a layer split.
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -63,7 +63,54 @@ uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
     return n;
 }
 
+// On a split the embedding, head and enabled drafter matrices share one block.
+struct NativeFixed {
+    uint64_t blocks = 0;
+    uint64_t separate = 0;
+};
+
+NativeFixed native_fixed(const Pack& pack, bool draft) {
+    NativeFixed fixed;
+    for (const auto& [name, t] : pack.tensors) {
+        if (name.starts_with("blk.") || (!draft && name.starts_with("dflash."))) continue;
+        if (const uint64_t bytes = native_matrix_bytes(t)) fixed.blocks += bytes;
+        else if (t.type == 0 || t.type == kTypeBF16) fixed.separate += core::cuda_malloc_bytes(t.bytes);
+    }
+    return fixed;
+}
+
 }  // namespace
+
+int CardCut::weight_card(const std::string& name) const {
+    const int l = parse_blk_layer(name);
+    return l < 0 ? 0 : card_of(l);
+}
+
+NativeBlocks native_blocks(const Pack& pack, bool draft, const CardCut& cut) {
+    NativeBlocks bytes;
+    bytes.fixed = native_fixed(pack, draft).blocks;
+    if (cut.split()) bytes.layers.resize((size_t) cut.cards());
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("blk.")) continue;
+        if (cut.split()) bytes.layers[(size_t) cut.weight_card(name)] += native_matrix_bytes(t);
+        else bytes.fixed += native_matrix_bytes(t);
+    }
+    return bytes;
+}
+
+uint64_t split_main_weight_bytes(const Pack& pack, bool draft) {
+    const Geometry& g = pack.geo;
+    if (g.native) {
+        const auto fixed = native_fixed(pack, draft);
+        return core::cuda_malloc_bytes(fixed.blocks) + fixed.separate;
+    }
+    uint64_t n = 0;
+    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
+        if (const TensorRef* r = pack.find(t)) n += core::cuda_malloc_bytes(r->bytes);
+    if (draft) n += drafter_card_bytes(pack);
+    n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
+    return n;
+}
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     if (pack.mx8) return false;
@@ -117,7 +164,8 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
             is_layer_proj_weight(name))
             continue;
-        per_layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
+        const uint64_t block = g.native ? native_matrix_bytes(t) : 0;
+        per_layer[(size_t) l] += block ? block : core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
     }
     return per_layer;
 }
@@ -127,8 +175,7 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
     uint64_t w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     if (g.native) {
         // The loader packs all quantized matrices into one allocation and shares projection scratch.
-        w += core::cuda_malloc_bytes(native_bytes(pack, req.draft)) +
-             core::cuda_malloc_bytes(5ull * kRows * g.n_ff * sizeof(float));
+        w += core::cuda_malloc_bytes(native_blocks(pack, req.draft, CardCut{}).fixed) + core::cuda_malloc_bytes(native_work_bytes(g));
         for (const auto& [name, t] : pack.tensors)
             if ((req.draft || !name.starts_with("dflash.")) && (t.type == 0 || t.type == kTypeBF16))
                 w += core::cuda_malloc_bytes(t.bytes);

@@ -42,7 +42,7 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         s.layer[(size_t) l] += 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
-        s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
+        s.fixed.push_back(card_fixed + core::cuda_malloc_bytes(native_work_bytes(g)) + (i == 0 ? main_fixed : 0));
         const uint64_t keep = i == 0 ? reserve : kSplitMargin;
         const uint64_t free = cards.cards[i].free;
         s.room.push_back(free > keep ? free - keep : 0);
@@ -65,11 +65,7 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, uint64_t gran,
                           int rows, int64_t stage_cells, bool kv_host_vmm, int kv_stage_slots) {
     const Geometry& g = pack.geo;
-    uint64_t n = 0;
-    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
-        if (const TensorRef* r = pack.find(t)) n += core::cuda_malloc_bytes(r->bytes);
-    if (draft) n += drafter_card_bytes(pack);
-    n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
+    uint64_t n = split_main_weight_bytes(pack, draft);
     const size_t kv_stage = kv_host_vmm ? (size_t) stage_cells * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, rows, kv_host_vmm, kv_stage_slots, !vision);
     const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, kv_stage_slots);
@@ -210,8 +206,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards; context %lld x %d sessions",
                       (double) weight_bytes_ / (double) (1ull << 30),
-                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", cut_.cards(),
-                      (long long) ctx_, n_sess);
+                      g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",
+                      cut_.cards(), (long long) ctx_, n_sess);
     return {};
 }
 
@@ -249,7 +245,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells) : kSplitMargin;
         const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.has_stq, pack.mx8, rows, kv_host_vmm, stage_slots, !ask.req.vision)
                                    : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, stage_slots);
-        m.workspace = std::min(ws, m.weights);
+        m.workspace = std::min(ws + core::cuda_malloc_bytes(native_work_bytes(g)), m.weights);
         m.weights -= m.workspace;
     }
     p.host.available = ask.host_available;

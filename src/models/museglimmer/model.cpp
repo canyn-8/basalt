@@ -374,8 +374,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           req.kv_host_vmm_auto ? "auto" : "host");
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    if (const auto result = g.native ? allocate_native(req) : model::Result{}; !result.ok())
-        return result;
+    if (const auto e = native_settings(g, req, req.gpus.cards.size()); !e.empty()) return {model::Status::Error, e};
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -391,6 +390,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // decides below whether global layers spill.
     const bool kv_auto = kv_host_vmm_ && req.kv_host_vmm_auto && !cut_.split();
     if (kv_auto) kv_host_vmm_ = false;
+    if (const auto result = allocate_native(req); !result.ok()) return result;
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -515,6 +515,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         layers_.assign((size_t) g.n_layers, LayerWeights{});
         layer_bytes_.clear();
         weight_bytes_ = weight_mark;
+        // Allocate after dev_mark so a retry replaces just the layer blocks for its new cut.
+        if (g.native && cut_.split() && !allocate_native_layers(err)) return false;
         for (int l = 0; l < g.n_layers; ++l) {
             LayerWeights& w = layers_[(size_t) l];
             const std::string b = "blk." + std::to_string(l) + ".";
@@ -864,8 +866,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
-    if (g.native && (req.sessions > 1 || ask.cards.size() > 1 || req.vision)) {
-        p.reason = "native Muse Glimmer requires a single text slot and one card";
+    if (const auto e = native_settings(g, req, ask.cards.size()); !e.empty()) {
+        p.reason = e;
         return;
     }
     if (split) return plan_split_memory(ask, pack, want, kv, p);

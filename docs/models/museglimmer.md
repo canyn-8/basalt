@@ -11,8 +11,8 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
-For text on one GPU with one session, the [IQ3 GGUF conversion](../model-file/museglimmer.md#text-only-iq3-gguf)
-also accepts a matching Q4_K DFlash 2 drafter. The two layouts use different weights and arithmetic.
+The [GGUF conversion](../model-file/museglimmer.md#text-only-gguf) supports IQ3 and Q4_K_M targets with an
+optional Q4_K DFlash 2 drafter. Run one text session on one GPU or use `--gpu-mode split` across GPUs.
 
 ### STQ packs
 
@@ -179,9 +179,10 @@ with its time in the prompt, each 2 x 2 square of its patches averaged as the re
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
 cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
 room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
-`--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
-`--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
-with fp16 cells), or two 16 GB cards for the pack.
+`--gpu-share` divides by the shares instead. For NVFP4 the split's tokens and logits are bitwise those of one card
+at every `--kv` ([several GPUs](../architecture/multi-gpu.md)). For Q4_K_M GGUF, automatic and fixed splits
+gave bitwise-identical logits over 64 decode steps with INT8 KV. A split can fit a longer context (1,048,576
+positions with fp16 cells) or spread the pack over two 16 GB cards.
 
 For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
 split each global layer's attention between both cards. Each card computes one of the two KV groups. The first

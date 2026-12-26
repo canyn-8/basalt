@@ -159,7 +159,7 @@ PromptPath::~PromptPath() {
     if (base_) cudaFree(base_);
 }
 
-bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+bool PromptPath::init(const MuseGlimmerModel& m, std::string& err, bool later_card) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
@@ -189,20 +189,23 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         blas_ = h;
         int dev = 0;
         cudaGetDevice(&dev);
-        if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+        if (later_card && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
-            bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
-            const core::OnDevice on(m.device());
-            ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
-            if (!ok) {
-                cudaGetLastError();
-                err = "cannot create the prompt path's tap events";
-                return false;
-            }
         }
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+    }
+    // Both MMQ and cuBLAS send the later cards' taps to the drafter on the main card.
+    if (use_draft && later_card) {
+        bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+        const core::OnDevice on(m.device());
+        ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            err = "cannot create the prompt path's tap events";
+            return false;
+        }
     }
     return unpark(err);
 }

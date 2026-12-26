@@ -385,25 +385,35 @@ int main(int argc, char** argv) {
             if (gg.get("museglimmer.gguf_native")) {
                 mg::Pack native;
                 check(mg::open_pack(pack, native, err) && native.geo.native, "the loader selects the GGUF layout");
-                model::MemoryAsk ask;
-                ask.cards.resize(1);
-                ask.req.paths.push_back(pack);
-                ask.req.adapters.emplace_back();
-                model::MemoryPlan plan;
-                a->plan_memory(ask, plan);
-                check(plan.why.find("--adapter: native GGUF") != std::string::npos,
-                      "the native path refuses adapters before reading their weights");
+                for (int cards : {1, 2}) {
+                    model::MemoryAsk ask;
+                    ask.cards.resize(cards);
+                    ask.req.gpus.cards.resize(cards);
+                    if (cards == 2) ask.req.gpus.mode = program::GpuMode::Split;
+                    ask.req.paths.push_back(pack);
+                    ask.req.adapters.emplace_back();
+                    model::MemoryPlan plan;
+                    a->plan_memory(ask, plan);
+                    check(plan.why.find("--adapter: native GGUF") != std::string::npos,
+                          cards == 1 ? "a native pack refuses adapters before reading their weights"
+                                     : "a split native pack refuses adapters before reading their weights");
+                }
                 auto matrix = [&](const char* key, int type, uint64_t k, uint64_t n) {
                     const mg::TensorRef* t = native.find(key);
                     check(t && t->type == type && t->shape.size() == 2 && t->shape[0] == k && t->shape[1] == n, key);
                 };
+                // IQ3_S and Q4_K_M both have a Q6_K head. Their embeddings distinguish them.
                 const auto* head = native.find("output.weight");
-                const bool mixed = head && head->type == 12;
-                matrix("token_embd.weight", mixed ? 12 : 21, 6656, 202048);
-                matrix("blk.0.attn_q.weight", mixed ? 12 : 21, 6656, 4096);
-                matrix("blk.0.attn_gate.weight", mixed ? 18 : 21, 6656, 4096);
-                matrix("blk.0.attn_v.weight", 12, 6656, 256);
-                matrix("output.weight", mixed ? 12 : 14, 6656, 202048);
+                const auto* embd = native.find("token_embd.weight");
+                const bool ud = head && head->type == 12;
+                const bool q4km = head && head->type == 14 && embd && embd->type == 12;
+                const int base = (ud || q4km) ? 12 : 21;
+                matrix("token_embd.weight", base, 6656, 202048);
+                matrix("blk.0.attn_q.weight", base, 6656, 4096);
+                matrix("blk.0.attn_gate.weight", q4km ? 12 : ud ? 18 : 21, 6656, 4096);
+                matrix("blk.0.attn_v.weight", q4km ? 14 : 12, 6656, 256);
+                if (q4km) matrix("blk.0.ffn_down.weight", 14, 19968, 6656);
+                matrix("output.weight", ud ? 12 : 14, 6656, 202048);
                 check(native.geo.draft.block == block, "the drafter is optional");
                 if (block) {
                     matrix("dflash.fc.0.weight", 12, 6656, 6656);

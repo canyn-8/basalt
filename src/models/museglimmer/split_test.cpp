@@ -56,7 +56,9 @@ int main() {
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
         check(rows() == kRows, "STQ stays narrow");
-        pack.has_stq = false;
+        pack.has_stq = false, pack.geo.native = true;
+        check(rows() == kRows, "GGUF verification fits each card's projection scratch");
+        pack.geo.native = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
 
@@ -128,6 +130,9 @@ int main() {
         check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "staging follows the split in either order");
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
             check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
+        weights.geo.native = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "GGUF has no packed NVFP4 down input to lend");
+        weights.geo.native = false;
         weights.has_stq = true;
         check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
         weights.has_stq = false;
@@ -461,6 +466,57 @@ int main() {
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
+
+    // A new cut replaces the GGUF layer allocations, keeping the embedding, head and optional drafter on card zero.
+    {
+        Pack gguf;
+        gguf.geo = p.geo;
+        gguf.geo.native = true;
+        gguf.geo.n_embd = 6656;
+        gguf.geo.n_ff = 19968;
+        const auto matrix = [&](const char* name, int type, uint64_t bytes) {
+            auto& t = gguf.tensors[name];
+            t.type = type;
+            t.bytes = bytes;
+        };
+        matrix("token_embd.weight", 12, 256);
+        matrix("output.weight", 14, 513);
+        matrix("dflash.blk.3.attn_v.weight", 12, 255);
+        matrix("blk.2.attn_gate.weight", 12, 257);
+        matrix("blk.3.ffn_down.weight", 14, 513);
+        matrix("blk.3.attn_v.weight", 12, 256);
+        matrix("blk.3.attn_norm.weight", 0, 256);
+        const auto spec = split_spec_of(gguf, 4096, KvType::F16, c, 3000, 200, reserve);
+        const uint64_t work = basalt::core::cuda_malloc_bytes(5ull * kRows * 19968 * sizeof(float));
+        check(spec.fixed[0] == 3200 + work && spec.fixed[1] == 200 + work, "native projection scratch on both cards");
+        check(spec.layer[3] == 1024 + basalt::core::cuda_malloc_bytes(256) + 2 * cell * 4096,
+              "native matrices share a slab with 256-byte alignment, factors have their own allocations");
+        check(cut.weight_card("blk.2.attn_gate.weight") == 0 && cut.weight_card("blk.3.ffn_down.weight") == 1 &&
+              cut.weight_card("blk.3.ffn_down") == 1 && one.weight_card("blk.3.ffn_down.weight") == 0,
+              "GGUF allocation and matrix lookup follow the same cut");
+        const auto first = native_blocks(gguf, true, cut);
+        check(first.fixed == 1280 && first.layers == std::vector<uint64_t>{512, 1024}, "only target blocks follow the split");
+        CardCut retry = cut;
+        retry.first[1] = 2;
+        const auto moved = native_blocks(gguf, true, retry);
+        check(moved.fixed == first.fixed && moved.layers == std::vector<uint64_t>{0, 1536}, "retry follows the new cut");
+        check(native_blocks(gguf, false, cut).fixed == 1024 && native_blocks(gguf, false, one).fixed == 2560,
+              "no drafter blocks without the drafter, one allocation without a split");
+        check(!split_ahead(gguf, cut, true) && !split_ahead(gguf, cut, false), "GGUF keeps its prompt buffers");
+
+        // The main card's one fixed block crosses a page boundary only when the drafter is enabled.
+        matrix("token_embd.weight", 12, 3 * kMiB);
+        matrix("output.weight", 14, kMiB);
+        matrix("output_norm.weight", 0, 6656 * 4);
+        matrix("dflash.fc.0.weight", 12, kMiB + 1);
+        matrix("dflash.norm.weight", 0, 6656 * 4);
+        matrix("dflash.selector.pred", 30, 256);
+        gguf.tensors["dflash.selector.pred"].shape = {1, 128};
+        const uint64_t norm = basalt::core::cuda_malloc_bytes(6656 * 4);
+        check(split_main_weight_bytes(gguf, false) == 4 * kMiB + norm, "the embedding and head share one allocation");
+        check(split_main_weight_bytes(gguf, true) == 6 * kMiB + 2 * norm + 512,
+              "DFlash matrices join the main block but F32 and BF16 weights allocate separately");
+    }
 
     Pack pack;
     pack.geo.n_embd = 6656;

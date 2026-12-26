@@ -31,15 +31,27 @@ struct CardCut {
     int begin(int card) const { return first[(size_t) card]; }
     int end(int card) const { return card + 1 < cards() ? first[(size_t) card + 1] : n_layers; }
     int card_of(int l) const;
+    int weight_card(const std::string& name) const;   ///< target blocks follow their layer, other matrices stay on card 0
     int device_of(int card) const { return devices[(size_t) card]; }
 };
+
+/// A single card holds all its GGUF matrices together. A split keeps the main card's embedding, head and drafter
+/// separate so another cut can replace just the layer allocations.
+struct NativeBlocks {
+    uint64_t fixed = 0;
+    std::vector<uint64_t> layers;   ///< bytes per card for this cut
+};
+NativeBlocks native_blocks(const Pack& pack, bool draft, const CardCut& cut);
+
+/// Weight allocations independent of the layer cut, including the optional drafter.
+uint64_t split_main_weight_bytes(const Pack& pack, bool draft);
 
 /// Both cards can keep a global INT8 read across staging planes in the unused packed down input.
 /// Without that space, a later card can still expand a cache that fits in one pair of planes.
 enum class SplitStage { None, Whole, Slabs };
 
 inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
-    if (cut.cards() != 2 || pack.has_stq || kv != KvType::I8) return SplitStage::None;
+    if (cut.cards() != 2 || pack.geo.native || pack.has_stq || kv != KvType::I8) return SplitStage::None;
     if (!pack.mx8 && cut.device_of(0) != cut.device_of(1)) return SplitStage::Slabs;
     return l0 == 0 ? SplitStage::None : SplitStage::Whole;
 }

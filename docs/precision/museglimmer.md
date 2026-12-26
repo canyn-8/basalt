@@ -3,10 +3,12 @@
 Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 1.5](../models/museglimmer.md). Pack:
 [model file](../model-file/museglimmer.md).
 
-## IQ3 GGUF
+## GGUF
 
-The text-only [GGUF layout](../model-file/museglimmer.md#text-only-iq3-gguf) keeps each matrix in its original GGML type.
+The text-only [GGUF layout](../model-file/museglimmer.md#text-only-gguf) keeps each matrix in its original GGML type.
 The prompt path packs Q8_1 activations for the consuming matrix. The decode path uses standard Q8_1 rows.
+At a layer split, prompt processing passes the residual and normalized input in FP32. Decode passes the
+FP32 residual and the BF16 input that the next card quantizes to Q8_1.
 The optional drafter keeps its Q4_K projections.
 The NVFP4 measurements below do not cover these separately quantized weights.
 
@@ -24,6 +26,12 @@ On the same rows, [Unsloth UD-IQ3_M and UD-IQ3_XXS](https://huggingface.co/unslo
 differ by −0.002605 ± 0.000192 mean KLD and +0.169 ± 0.029 percentage points of top-1 agreement
 (M minus XXS, paired bootstrap). The [AtomicChat IQ3_S weights](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF)
 can differ before quantization, so that row measures the combined difference from the reference.
+
+For the [Q4_K_M target](../model-file/museglimmer.md#text-only-gguf), a partial run covered the first 341
+conversations (292,237 assistant rows) with the same scoring settings. Mean KLD was 0.205972 ± 0.005601,
+top-1 agreement 86.54 ± 0.30% and PPL ratio 1.250905 ± 0.007640. This subset omits tools, long context and
+part of the multilingual set. The source weights also differ from the BF16 reference before quantization,
+so the scores cannot isolate the cost of Q4_K_M.
 
 ## NVFP4 summary
 
