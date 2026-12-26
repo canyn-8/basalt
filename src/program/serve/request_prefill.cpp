@@ -72,7 +72,10 @@ Flow Request::read_prompt() {
     // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
     // end, and a stride where a boundary lies now stands for it.
     const auto& held = runtime_.checks;
-    if (resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) { return is_stride(c) && (int64_t) c.ids.size() == resume; })) {
+    const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+        return is_stride(c) && (int64_t) c.ids.size() == resume;
+    });
+    if (resumed_stride) {
         const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
         if (root == resume) runtime_.touch_check(resume, ConvCheckpoint::kRoot);
@@ -87,9 +90,11 @@ Flow Request::read_prompt() {
         runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
         runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
-        if (read_from == 0 && runtime_.o.reply_role_token < 0)
+        // Recompute the end of an edited document so a later question can reuse the revised text.
+        const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
+        if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
             document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
-                                            [this](int32_t id) { return runtime_.token_bytes(id); });
+                                            [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
         else if (read_from >= 256 && read_from == system_root(turn_at))
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     }
@@ -144,27 +149,34 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : stops) {
-        if (to <= at) continue;
-        if (!stride_checkpoint(at)) {
-            part_from = at;
-            part_end = *std::find_if(stops.begin(), stops.end(), [&](int64_t s) { return s > at && !stride_checkpoint(s); });
+    {
+        struct SfxSyncGuard {
+            Request& self;
+            explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
+            ~SfxSyncGuard() { self.prompt_sfx_end(); }
+        } sfx_guard{*this};
+        for (const int64_t to : stops) {
+            if (to <= at) continue;
+            if (!stride_checkpoint(at)) {
+                part_from = at;
+                part_end = *std::find_if(stops.begin(), stops.end(), [&](int64_t s) { return s > at && !stride_checkpoint(s); });
+            }
+            const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
+            const auto start = time_media ? Clock::now() : Clock::time_point{};
+            const int64_t begin = at;
+            const Flow flow = read_to(to);
+            if (time_media && flow == Flow::proceed && at > begin) {
+                const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
+                if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
+                                           (long long) pads, (long long) (at - begin), ms);
+            }
+            if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
+            if (flow != Flow::proceed) return flow;
         }
-        const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
-        const auto start = time_media ? Clock::now() : Clock::time_point{};
-        const int64_t begin = at;
-        const Flow flow = read_to(to);
-        if (time_media && flow == Flow::proceed && at > begin) {
-            const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
-            if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
-                                       (long long) pads, (long long) (at - begin), ms);
-        }
-        if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
-        if (flow != Flow::proceed) return flow;
+        mark_first_phase(FirstTokenTiming::Other);
+        if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     }
-    mark_first_phase(FirstTokenTiming::Other);
-    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
     if (!cancelled && req_decode_only) {
         if (runtime_.o.prompt_cache > 0 && n > 1) {

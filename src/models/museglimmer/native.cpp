@@ -40,6 +40,7 @@ bool MuseGlimmerModel::allocate_native_blocks(int c, uint64_t bytes) {
 
 model::Result MuseGlimmerModel::allocate_native(const model::LoadRequest& req) {
     const auto& g = pack_.geo;
+    if (!g.native) return {};
     // Mat keeps a pointer to its card's work for the lifetime of the model.
     native_.resize((size_t) cut_.cards());
     const size_t n = (size_t) kRows * g.n_ff;

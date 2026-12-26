@@ -55,10 +55,14 @@ int main(int argc, char** argv) {
     check(n.turn == "<|start|>" && n.reply_role == "assistant" && n.system_role == "system", "the Atem turn and roles");
     check(n.image_pad == "<|patch|>" && n.video_pad == "<|video|>", "the media placeholders");
     const program::grammar::ToolForm tf = a->tool_form();
-    check(tf.trigger == "<atem:function_calls>" && tf.text_end == "</atem:parameter>",
-          "the Atem call form names its trigger and raw-value close");
+    check(tf.trigger == "<atem:function_calls>" &&
+              tf.trigger_pattern == "<\\|message\\|>\\n?(<atem:function_calls>)" &&
+              tf.text_end == "</atem:parameter>",
+          "the Atem call form names its trigger, anchored trigger pattern and raw-value close");
     check(tf.call_head == " to=" && tf.call_join == "<|eom|><|start|>assistant to=" && tf.call_join_end == "<|message|>",
           "a later call is a message of its own, after <|eom|>");
+    check(tf.call_start == "<atem" && tf.call_open.starts_with(tf.call_start) && tf.trigger.starts_with(tf.call_start),
+          "a call is held from its opening tag's first characters");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
@@ -184,6 +188,13 @@ int main(int argc, char** argv) {
         const uint64_t conv_bytes = 256ull << 20;
         const uint64_t full_need = all_weights + ws_bytes + res_bytes + conv_bytes;
 
+        // The late check measures free VRAM with just the input table and its device scale still to allocate.
+        const uint64_t mapped_need = ws_bytes + res_bytes + conv_bytes + core::cuda_malloc_bytes(sizeof(float));
+        const uint64_t resident_need = mapped_need + embd_vram;
+        const auto spill = [&](uint64_t free) { return mg::embedding_spill_fits(te_bytes, ws_bytes + res_bytes + conv_bytes, free); };
+        check(!spill(resident_need) && spill(resident_need - 1), "only spill a table that no longer fits on the card");
+        check(spill(mapped_need) && !spill(mapped_need - 1), "a mapped table still needs its device scale");
+
         const mg::SingleCardPlacement fitting =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need + (1ull << 30), true, 64ull << 30);
         check(!fitting.map_embd_host && fitting.host_embedding == 0 && fitting.gpu_weights == all_weights,
@@ -236,6 +247,15 @@ int main(int argc, char** argv) {
               "layer with STQ projection is not NVFP4-slab-packable");
         check(mg::packed_layer_weight_bytes(p)[0] == unpacked_proj + layer_misc,
               "non-packable layer falls back to per-tensor cudaMalloc accounting");
+
+        // --adapter's rule for an STQ pack: each layer's MLP in one format, the layers and the attention in any
+        check(mg::mlp_formats_mixed(p), "an STQ gate beside NVFP4 up and down is a mixed MLP");
+        p.tensors["blk.0.ffn_up.weight"].type = kTypeStqMin;
+        check(mg::mlp_formats_mixed(p), "an STQ gate and up beside an NVFP4 down is a mixed MLP");
+        p.tensors["blk.0.ffn_down.weight"].type = kTypeStqMin;
+        check(!mg::mlp_formats_mixed(p), "an all-STQ MLP is not mixed, other layers' NVFP4 ones notwithstanding");
+        p.tensors["blk.1.attn_output.weight"].type = kTypeStqMin;
+        check(!mg::mlp_formats_mixed(p), "an STQ attention projection does not mix the MLP");
 
         p.mx8 = true;
         check(!mg::layer_nvfp4_packable(p, 1), "MXFP8 pack does not use NVFP4 layer slabs");
