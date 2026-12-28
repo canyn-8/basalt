@@ -16,6 +16,9 @@ optional Q4_K DFlash 2 drafter. Run one text session on one GPU or use `--gpu-mo
 
 ### STQ packs
 
+On one card you can [use a separate LoRA trained on another quantization](../configuration/adapters.md#using-a-lora-with-another-quantization)
+of the same Muse Glimmer checkpoint.
+
 Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
 allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
 section) while keeping the token embedding, output head (`1.41 GiB`), norms, ViT-G/14 vision tower (`1.61 GiB`) and
@@ -158,6 +161,7 @@ single card and on a two-card split when both cards have room for the wider wind
 An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
+Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
 When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
@@ -165,8 +169,9 @@ grammars keep the regular window.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time. The text model reads a picture's rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM and
+stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
+gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
@@ -174,15 +179,24 @@ are sized and cut as Meta's processor does (cells of 56 pixels); a video is samp
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
 
+The main card normally reads the pictures. With a single session split across two cards, two consecutive
+pictures that each need a separate pass can run at the same time, one per card. Both cards read the same
+weights from host RAM. If either card lacks room, the main card takes both passes. Pictures that fit in
+one pass stay together. Video keeps its usual grouping on the main card.
+
 ## Several cards
 
-`--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
-cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
-room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
-`--gpu-share` divides by the shares instead. For NVFP4 the split's tokens and logits are bitwise those of one card
-at every `--kv` ([several GPUs](../architecture/multi-gpu.md)). For Q4_K_M GGUF, automatic and fixed splits
-gave bitwise-identical logits over 64 decode steps with INT8 KV. A split can fit a longer context (1,048,576
-positions with fp16 cells) or spread the pack over two 16 GB cards.
+`--gpu 0,1 --gpu-mode split` divides consecutive layers across up to eight cards. Each card holds its layers' weights
+and KV cells. The main card also holds the embedding, head, sampler and drafter. A split can fit a longer context
+(1,048,576 positions with fp16 cells) or spread the pack over two 16 GB cards.
+
+With one slot or at least three cards, automatic placement fills the main card first. With two cards and
+`--max-running` above 1, it balances layers by free VRAM and overlaps two decode microbatches when drafting or
+past half a batch window. Use `--gpu-share` to set the shares explicitly. Native GGUF supports one slot.
+
+For NVFP4, split and single-card runs give bitwise-identical tokens and logits at every
+[`--kv` setting](../architecture/multi-gpu.md). For Q4_K_M GGUF, automatic and fixed splits gave
+bitwise-identical logits over 64 decode steps with INT8 KV.
 
 For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
 split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
@@ -210,6 +224,9 @@ without its call. With tools offered every message names its recipient, as in tr
 make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
+incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
 
 With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
