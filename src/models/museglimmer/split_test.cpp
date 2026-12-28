@@ -60,7 +60,9 @@ int main() {
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
         check(rows() == kRows, "STQ stays narrow");
-        pack.has_stq = false;
+        pack.has_stq = false, pack.geo.native = true;
+        check(rows() == kRows, "GGUF verification fits each card's projection scratch");
+        pack.geo.native = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
 
@@ -132,6 +134,9 @@ int main() {
         check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "staging follows the split in either order");
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
             check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
+        weights.geo.native = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "GGUF has no packed NVFP4 down input to lend");
+        weights.geo.native = false;
         weights.has_stq = true;
         check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
         weights.has_stq = false;

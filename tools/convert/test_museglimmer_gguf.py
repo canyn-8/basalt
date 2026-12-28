@@ -53,6 +53,8 @@ class NativeLayouts(unittest.TestCase):
             ([tensor("output.weight", 21, 6656, 202048)], False, "unexpected"),
             ([tensor("fc.weight", 12, 6656, 33280)], True, "unexpected"),
             ([tensor("fc.weight", 21, 33280, 6656)], True, "unexpected"),
+            ([tensor("blk.0.attn_v.weight", 14, 6656, 1024)], True, "unexpected"),
+            ([tensor("blk.0.ffn_down.weight", 14, 19968, 6656)], True, "unexpected"),
         ]:
             with self.subTest(tensors=tensors), self.assertRaisesRegex(ValueError, msg):
                 mg.check_tensors(SimpleNamespace(tensors=tensors), draft)
@@ -82,7 +84,17 @@ class NativeLayouts(unittest.TestCase):
             add(b + "ffn_down.weight", (21, 12)[i % 2], f, h)
         src = SimpleNamespace(tensors=list(table.values()))
         mg.check_tensors(src)
+        # Q4_K_M uses Q6_K for the head and selected value and down projections.
+        for t in src.tensors:
+            if t.type_id:
+                t.type_id = 12
+        table["output.weight"].type_id = 14
+        for i in range(0, 52, 2):
+            table[f"blk.{i}.attn_v.weight"].type_id = 14
+            table[f"blk.{i}.ffn_down.weight"].type_id = 14
+        mg.check_tensors(src)
         for name, typ in (("blk.51.ffn_down.weight", 22), ("blk.33.attn_q.weight", 14),
+                          ("blk.0.attn_gate.weight", 14), ("blk.0.ffn_up.weight", 14),
                           ("blk.0.ffn_gate.weight", 30), ("token_embd.weight", 23)):
             t = table[name]
             old, t.type_id = t.type_id, typ

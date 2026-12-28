@@ -8,10 +8,77 @@
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
+#include <vector>
 
 using namespace basalt::models::museglimmer;
 
 void check_split_pipeline(void (*check)(bool, const char*)) {
+    // A new cut replaces the GGUF layer allocations, keeping the embedding, head and optional drafter on card zero.
+    {
+        constexpr uint64_t kMiB = 1ull << 20;
+        Pack gguf;
+        gguf.geo.n_layers = 4;
+        gguf.geo.n_kv = 2;
+        gguf.geo.hd = 64;
+        gguf.geo.window = 128;
+        gguf.geo.swa = {true, true, true, false};
+        gguf.geo.native = true;
+        gguf.geo.n_embd = 6656;
+        gguf.geo.n_ff = 19968;
+        const auto matrix = [&](const char* name, int type, uint64_t bytes) {
+            auto& t = gguf.tensors[name];
+            t.type = type;
+            t.bytes = bytes;
+        };
+        matrix("token_embd.weight", 12, 256);
+        matrix("output.weight", 14, 513);
+        matrix("dflash.blk.3.attn_v.weight", 12, 255);
+        matrix("blk.2.attn_gate.weight", 12, 257);
+        matrix("blk.3.ffn_down.weight", 14, 513);
+        matrix("blk.3.attn_v.weight", 12, 256);
+        matrix("blk.3.attn_norm.weight", 0, 256);
+        basalt::model::GpuCards cards;
+        cards.mode = basalt::program::GpuMode::Split;
+        cards.cards.resize(2);
+        const auto spec = split_spec_of(gguf, 4096, KvType::F16, cards, 3000, 200, 0);
+        const uint64_t cell = kv_cell_bytes(KvType::F16, gguf.geo.n_kv, gguf.geo.hd);
+        const uint64_t work = basalt::core::cuda_malloc_bytes(5ull * kRows * 19968 * sizeof(float));
+        check(spec.fixed[0] == 3200 + work && spec.fixed[1] == 200 + work, "native projection scratch on both cards");
+        check(spec.layer[3] == 1024 + basalt::core::cuda_malloc_bytes(256) + 2 * cell * 4096,
+              "native matrices share a slab with 256-byte alignment, factors have their own allocations");
+        CardCut cut;
+        cut.first = {0, 3};
+        cut.devices = {0, 1};
+        cut.n_layers = gguf.geo.n_layers;
+        CardCut one;
+        one.n_layers = gguf.geo.n_layers;
+        check(cut.weight_card("blk.2.attn_gate.weight") == 0 && cut.weight_card("blk.3.ffn_down.weight") == 1 &&
+              cut.weight_card("blk.3.ffn_down") == 1 && one.weight_card("blk.3.ffn_down.weight") == 0,
+              "GGUF allocation and matrix lookup follow the same cut");
+        const auto first = native_blocks(gguf, true, cut);
+        check(first.fixed == 1280 && first.layers == std::vector<uint64_t>{512, 1024}, "only target blocks follow the split");
+        CardCut retry = cut;
+        retry.first[1] = 2;
+        const auto moved = native_blocks(gguf, true, retry);
+        check(moved.fixed == first.fixed && moved.layers == std::vector<uint64_t>{0, 1536}, "retry follows the new cut");
+        check(native_blocks(gguf, false, cut).fixed == 1024 && native_blocks(gguf, false, one).fixed == 2560,
+              "no drafter blocks without the drafter, one allocation without a split");
+        check(!split_ahead(gguf, cut, true) && !split_ahead(gguf, cut, false), "GGUF keeps its prompt buffers");
+
+        // The main card's one fixed block crosses a page boundary only when the drafter is enabled.
+        matrix("token_embd.weight", 12, 3 * kMiB);
+        matrix("output.weight", 14, kMiB);
+        matrix("output_norm.weight", 0, 6656 * 4);
+        matrix("dflash.fc.0.weight", 12, kMiB + 1);
+        matrix("dflash.norm.weight", 0, 6656 * 4);
+        matrix("dflash.selector.pred", 30, 256);
+        gguf.tensors["dflash.selector.pred"].shape = {1, 128};
+        const uint64_t norm = basalt::core::cuda_malloc_bytes(6656 * 4);
+        check(split_main_weight_bytes(gguf, false) == 4 * kMiB + norm, "the embedding and head share one allocation");
+        check(split_main_weight_bytes(gguf, true) == 6 * kMiB + 2 * norm + 512,
+              "DFlash matrices join the main block but F32 and BF16 weights allocate separately");
+    }
+
     // Multi-session 2-card split balances layers and accounts for card-0 pipeline scratch.
     {
         int ndev = 0;

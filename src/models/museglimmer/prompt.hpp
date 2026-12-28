@@ -37,7 +37,7 @@ struct Mat;
 class PromptPath {
 public:
     ~PromptPath();
-    bool init(const MuseGlimmerModel& m, std::string& err);
+    bool init(const MuseGlimmerModel& m, std::string& err, bool later_card = false);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
@@ -87,7 +87,7 @@ public:
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
-    /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
+    /// (GGUF, STQ and 8-bit layers take the normed fp32 rows in xn_rows() in place of both).
     /// `taps`: the tap layers among them hand their rows to drafter_tap.
     /// `kv_only`: nothing reads the rows the model's last layer gives (a chunk with rows to follow before the read's
     /// stop: no head runs on it, and the rows after it read its keys and values alone). That layer, when it is among
@@ -95,7 +95,7 @@ public:
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
+    float* xn_rows() const { return native_x_ ? native_x_ : tmp_; }   ///< the next layer's normed fp32 input rows
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
     void* stage_k() const { return base_ ? tmp_ : nullptr; }

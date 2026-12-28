@@ -11,8 +11,8 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
-For text on one GPU with one session, the [IQ3 GGUF conversion](../model-file/museglimmer.md#text-only-iq3-gguf)
-also accepts a matching Q4_K DFlash 2 drafter. The two layouts use different weights and arithmetic.
+The [GGUF conversion](../model-file/museglimmer.md#text-only-gguf) supports IQ3 and Q4_K_M targets with an
+optional Q4_K DFlash 2 drafter. Run one text session on one GPU or use `--gpu-mode split` across GPUs.
 
 ### STQ packs
 
@@ -186,13 +186,17 @@ one pass stay together. Video keeps its usual grouping on the main card.
 
 ## Several cards
 
-`--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
-cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share`, one slot (or three or more
-cards) fills the main card first so a model that nearly fits one card keeps its decode speed there; two cards with
-`--max-running` above 1 balance layers by free VRAM across both cards and overlap two decode microbatches across the cards when
-drafted or past half a batch window. `--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise
-those of one card, at every `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one
-card (1,048,576 positions with fp16 cells), or two 16 GB cards for the pack.
+`--gpu 0,1 --gpu-mode split` divides consecutive layers across up to eight cards. Each card holds its layers' weights
+and KV cells. The main card also holds the embedding, head, sampler and drafter. A split can fit a longer context
+(1,048,576 positions with fp16 cells) or spread the pack over two 16 GB cards.
+
+With one slot or at least three cards, automatic placement fills the main card first. With two cards and
+`--max-running` above 1, it balances layers by free VRAM and overlaps two decode microbatches when drafting or
+past half a batch window. Use `--gpu-share` to set the shares explicitly. Native GGUF supports one slot.
+
+For NVFP4, split and single-card runs give bitwise-identical tokens and logits at every
+[`--kv` setting](../architecture/multi-gpu.md). For Q4_K_M GGUF, automatic and fixed splits gave
+bitwise-identical logits over 64 decode steps with INT8 KV.
 
 For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
 split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
