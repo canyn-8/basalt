@@ -5,6 +5,8 @@
 namespace basalt::program::serve {
 
 std::vector<int64_t> Runtime::shared_prompt_cuts(const std::vector<int32_t>& ids) {
+    const int prompt_cache = o.prompt_cache;
+    if (prompt_cache <= 1) return {};
     const int64_t minimum = prefix_min();
     if (minimum <= 0) return {};
     if ((int64_t) ids.size() <= minimum) return {};
@@ -23,7 +25,7 @@ std::vector<int64_t> Runtime::shared_prompt_cuts(const std::vector<int32_t>& ids
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     // The ordinary checkpoint pool still owns the bound; leave room for the turn.
-    const size_t keep = (size_t) o.prompt_cache - 1;
+    const size_t keep = (size_t) prompt_cache - 1;
     if (cuts.size() > keep) cuts.erase(cuts.begin() + 1, cuts.end() - (std::ptrdiff_t) (keep - 1));
     return cuts;
 }

@@ -31,6 +31,8 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     }
     if (req_score >= 0) {   // the prompt is the stream up to the first scored row; the rest is forced
         n = (decltype(n)) (req_score + 1);
+        // The gate owns the validated continuation. Only the prompt belongs in cache keys and suffix history.
+        ids.resize((size_t) n);
         max_new = (decltype(max_new)) (ppl->end() - ppl->first());
     }
     req_temperature = 0.0f;

@@ -26,7 +26,7 @@ from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
 from serve.api.symbol_fonts import named, signs, used, word_fonts
 from serve.api.word_numbers import write_numbers
-from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
+from serve.engine.image_source import IMAGE_MAX_BYTES, ImageRefused, ImageSources, compact_base64, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
 DOCUMENT_PARTS = ("document", "file", "input_file", "search_result")
@@ -222,7 +222,7 @@ def _data_url(value, kind: str) -> tuple[str, bytes]:
 def _b64(value, what: str) -> bytes:
     if not isinstance(value, str):
         raise ValueError(f"{what} must be a base64 string")
-    value = value.translate(_WS)                        # line-wrapped base64, as an image's data: URL is read
+    value = compact_base64(value)
     if len(value) > MAX_DOCUMENT_BYTES * 4 // 3 + 4:
         raise ValueError(f"{what}: a document is limited to {MAX_DOCUMENT_BYTES >> 20} MiB")
     try:

@@ -204,6 +204,9 @@ void serving_session_edges() {
         }
         const auto cuts = fixture.runtime->shared_prompt_cuts(leader);
         check(cuts == std::vector<int64_t>{2048}, "shared anchors leave space for the turn in a two-checkpoint cache");
+        fixture.options.prompt_cache = 1;
+        check(fixture.runtime->prefix_min() == 0 && fixture.runtime->shared_prompt_cuts(leader).empty(),
+              "a single checkpoint advertises no coalescing");
         fixture.options.prompt_cache = 0;
         check(fixture.runtime->prefix_min() == 0 && fixture.runtime->shared_prompt_cuts(leader).empty(),
               "disabled checkpoints advertise no coalescing");

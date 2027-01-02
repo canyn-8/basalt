@@ -15,6 +15,18 @@ from serve.service_sleep import available_ram_mib
 from serve.util.lazy import Lazy
 
 
+def wake_replicas(replicas, gpu: int | None = None):
+    """Wake loaded replicas in order, stopping when one cannot resume."""
+    if gpu is not None and len(replicas) != 1:
+        raise ValueError("GPU migration requires exactly one loaded engine")
+    result = "not loaded"
+    for replica in replicas:
+        result = replica.wake(**({"gpu": gpu} if gpu is not None else {}))
+        if result != "awake":
+            break
+    return result
+
+
 class ServiceLoad:
     """Service's model lifecycle: load, unload, the VRAM reserve, park, sleep, wake and the idle timers."""
 
@@ -114,11 +126,20 @@ class ServiceLoad:
             finally:
                 self.booting = False
                 self.loading = False
-        self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
-        threading.Thread(target=run, daemon=True).start()
+        with self.vram_cv:  # serialize the boot handoff with stop()
+            if self.stopping.is_set():
+                return
+            self.load_kind, self.loading = "weights", True
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except (RuntimeError, OSError):
+                self.loading = False
+                raise
         # The registration thread can build these while the single engine loads.
         # Leave each wrapper in place so a concurrent request uses the same lock.
         for obj in (self._tok, self._template):
+            if self.stopping.is_set():
+                break
             if isinstance(obj, Lazy):
                 try:
                     obj.get()
@@ -502,16 +523,20 @@ class ServiceLoad:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
 
-    def _wake(self) -> bool:
+    def _wake(self, gpu: int | None = None) -> bool:
         """Wake a sleeping engine (caller holds fifo). False: the wake failed and the engine was ended, so the caller
         loads it again at once, with no wait; the one line here says so."""
         t = time.time()
         try:
-            self.engine.wake(vram_check=self._wake_vram_check)
+            self.engine.wake(vram_check=self._wake_vram_check, **({"gpu": gpu} if gpu is not None else {}))
         except WakeBlocked as e:                        # nothing was touched: it stays asleep until the memory is free
             print(f"[server] error: the model cannot wake: {e}", flush=True)
+            if gpu is not None:
+                raise
             raise GpuBusy(f"the model cannot wake: {e}") from None
         except (ValueError, EngineDied) as e:
+            if gpu is not None:
+                raise
             log = getattr(self.engine, "log_path", None)
             print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
                   flush=True)
@@ -614,12 +639,19 @@ class ServiceLoad:
                 ctl.release()
             self.fifo.release()
 
-    def wake(self) -> str:
+    def wake(self, gpu: int | None = None) -> str:
         """Explicitly reclaim the GPU. A failed wake leaves automatic loads blocked."""
         if self.stopping.is_set() or not self.fifo.acquire(blocking=False):
             return "busy"
         held = self.external_sleep
         try:
+            if gpu is not None:
+                if getattr(self.engine, "asleep", False) is not True:
+                    raise ValueError("GPU migration requires a sleeping engine")
+                self._wake(gpu=gpu)
+                self.gpu_index, self.gpu_indices = gpu, [gpu]
+                if self.card:
+                    self.card.update(gpus=1, gpu_ids=[gpu])
             self.external_sleep = False
             self.ensure_loaded()
             self.last_request_at = time.time()
@@ -659,8 +691,7 @@ class ServiceLoad:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(max(1.0, min(30.0, self.idle_sleep_s / 4)))
+            while not self._sleep_until_stop(max(1.0, min(30.0, self.idle_sleep_s / 4))):
                 try:
                     self.sleep(idle_for=self.idle_sleep_s)
                 except EngineDied as e:                 # the next request starts it again

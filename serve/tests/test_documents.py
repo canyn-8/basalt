@@ -170,14 +170,20 @@ class PdfText(unittest.TestCase):
         self.assertEqual(anthropic[0]["content"], chat[0]["content"])
         self.assertEqual(anthropic[0]["content"], responses[0]["content"])
 
+    def test_compact_document_base64_reaches_the_decoder_without_a_copy(self):
+        data = b64(PAPER)
+        with mock.patch.object(base64, "b64decode", wraps=base64.b64decode) as decode:
+            self.assertEqual(documents._b64(data, "file_data"), PAPER)
+        self.assertIs(decode.call_args.args[0], data)
+
     def test_line_wrapped_base64_is_read(self):
         """base64 in lines, as MIME encoders and `base64 FILE` write it, is the same document as on one line."""
         one_line, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [anthropic_doc(PAPER)]}]})
         lf = base64.encodebytes(PAPER).decode()                         # 76 columns, a newline after each line
         self.assertGreater(lf.count("\n"), 3)
         crlf = " " + lf.replace("\n", "\r\n") + "\t"
-        for data in (lf, crlf):
-            with self.subTest(data=data[:8] + ("CRLF" if "\r" in data else "LF")):
+        for separator, data in (("LF", lf), ("CRLF", crlf), ("FF/VT", lf.replace("\n", "\f\v"))):
+            with self.subTest(separator=separator):
                 block = {"type": "document", "title": "paper.pdf",
                          "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
                 anthropic, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})

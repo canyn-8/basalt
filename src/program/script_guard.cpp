@@ -40,7 +40,8 @@ constexpr ScriptRange kScriptRanges[] = {
     {0xA960u, 0xA97Fu, kScriptHangul},      // Hangul Jamo Extended-A
     {0xAC00u, 0xD7AFu, kScriptHangul},      // Hangul Syllables
     {0xD7B0u, 0xD7FFu, kScriptHangul},      // Hangul Jamo Extended-B
-    {0x3040u, 0x30FFu, kScriptKana},        // Hiragana + Katakana
+    {0x3040u, 0x30FAu, kScriptKana},
+    {0x30FCu, 0x30FFu, kScriptKana},
     {0x31F0u, 0x31FFu, kScriptKana},        // Katakana Phonetic Extensions
     {0xFF65u, 0xFF9Fu, kScriptKana},        // Halfwidth Katakana
     {0x3000u, 0x303Fu, kScriptCJK},         // CJK Symbols and Punctuation
@@ -161,6 +162,8 @@ uint16_t target_script(std::string_view line) {
     if (word != "into" && word != "to") return 0;
     word = next();
     if (word == "natural" || word == "polite" || word == "formal" || word == "informal") word = next();
+    if (word == "traditional" || word == "simplified")
+        return next() == "chinese" && line.empty() ? kScriptCJK : 0;
     if (!line.empty()) return 0;
     if (word == "japanese") return kScriptKana;  // begin also allows Kanji for Kana
     if (word == "chinese") return kScriptCJK;

@@ -128,8 +128,10 @@ def main() -> int:
             ns = sorted(qd.items(), key=lambda kv: -kv[1])
             rgap = rs[0][1] - rs[1][1] if len(rs) > 1 else float("nan")
             ngap = ns[0][1] - ns[1][1] if len(ns) > 1 else float("nan")
-            first_diff = (len(kl), r["token"], n["token"], rgap, ngap,
-                          abs(pd.get(r["token"], 0.0) - pd.get(n["token"], 0.0)))
+            rlp = pd.get(r["token"])
+            qlp = qd.get(r["token"])
+            dlp = abs(rlp - qlp) if rlp is not None and qlp is not None else float("nan")
+            first_diff = (len(kl), r["token"], n["token"], rgap, ngap, dlp)
         rp = sorted(pd.values(), reverse=True)
         if len(rp) > 1:
             gaps.append(rp[0] - rp[1])
@@ -151,7 +153,10 @@ def main() -> int:
         step, rt, nt, rgap, ngap, dlp = first_diff
         print(f"the first step whose argmax differs: step {step} (ref token {rt}, new token {nt})")
         print(f"  the tie's margin there: ref {rgap:.4g}, new {ngap:.4g}")
-        print(f"  the winner's logprob in the two builds: {dlp:.4g} apart")
+        if math.isnan(dlp):
+            print("  the winner's logprob in the two builds: nan (missing from one build)")
+        else:
+            print(f"  the winner's logprob in the two builds: {dlp:.4g} apart")
     print(f"  the KLD: mean {sum(kl)/n:.4g}, max {max(kl):.4g}")
     print(f"  the largest |dlogprob| over a shared token: {max_dp:.4g}")
     print(f"  the same argmax: {same_tok}/{n} ({100.0*same_tok/n:.1f}%)")

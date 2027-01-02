@@ -146,6 +146,29 @@ def test_distribution_cli_reports_first_flip(monkeypatch, tmp_path, capsys):
     assert f"mean {math.log(3)/4:.4g}, max {math.log(3)/2:.4g}" in out
 
 
+@pytest.mark.parametrize("new_alts, expected", [
+    ({0: math.log(0.6), 1: math.log(0.4)}, f"{abs(math.log(0.75) - math.log(0.4)):.4g} apart"),
+    ({0: math.log(0.6), 2: math.log(0.4)}, "nan (missing from one build)"),
+])
+def test_distribution_cli_first_flip_winner_logprob(monkeypatch, tmp_path, capsys, new_alts, expected):
+    prompt = tmp_path / "prompt"
+    prompt.write_text("1 2")
+    monkeypatch.setattr(sys, "argv", ["dist", "ref", "new", "--model", "pack", "--tokens-file", str(prompt),
+                                     "--tokens", "2", "--top", "2"])
+
+    def rows(binary, args, ids, tokens, top, log):
+        same = {"token": 1, "logprob": math.log(0.75), "alts": {1: math.log(0.75), 0: math.log(0.25)}}
+        if binary == "ref":
+            return [same, same]
+        return [same, {"token": 0, "logprob": math.log(0.6), "alts": new_alts}]
+
+    monkeypatch.setattr(dist, "run_one", rows)
+    assert dist.main() == 0
+    out = capsys.readouterr().out
+    assert "step 1 (ref token 1, new token 0)" in out
+    assert f"the winner's logprob in the two builds: {expected}" in out
+
+
 @pytest.mark.parametrize("delta, verdict", [(0.03125, "OK"), (0.0625, "SUSPECT"), (1, "CORRUPTION")])
 def test_teacher_forcing_scores_the_same_generated_stream(monkeypatch, tmp_path, capsys, delta, verdict):
     prompt = tmp_path / "prompt"

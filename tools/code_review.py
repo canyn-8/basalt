@@ -99,7 +99,7 @@ def split_files(diff):
 
 def annotate(text, limit):
     """Prefix added and context lines with their new-file line number; stop at a hunk boundary past limit chars."""
-    out, n, size, cut = [], 0, 0, False
+    out, n, size, cut, in_hunk = [], 0, 0, False, False
     for line in text.splitlines():
         if line.startswith("@@"):
             if size > limit:
@@ -107,8 +107,12 @@ def annotate(text, limit):
                 break
             m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", line)
             n = int(m.group(1)) if m else 0
+            in_hunk = True
             s = line
-        elif line.startswith(("diff --git", "index ", "--- ", "+++ ", "new file", "deleted file", "similarity", "rename ", "old mode", "new mode")):
+        elif line.startswith("diff --git "):
+            in_hunk = False
+            s = line
+        elif not in_hunk and line.startswith(("diff --git", "index ", "--- ", "+++ ", "new file", "deleted file", "similarity", "rename ", "old mode", "new mode")):
             s = line
         elif line.startswith("-"):
             s = line

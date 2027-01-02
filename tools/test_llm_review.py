@@ -195,6 +195,43 @@ class CodeReview(unittest.TestCase):
         self.assertIn("L11: +int y = *p;", chunks[0])
         self.assertTrue(any("x.ids" in s for s in skipped))
 
+    def test_added_double_plus_lines_inside_hunks_are_numbered(self):
+        diff = """diff --git a/src/a.cpp b/src/a.cpp
+index 1..2 100644
+--- a/src/a.cpp
++++ b/src/a.cpp
+@@ -1,3 +1,4 @@
+ int i = 0;
+--- i;
++++ i;
++int j = i;
+ return j;
+diff --git a/src/b.cpp b/src/b.cpp
+index 3..4 100644
+--- a/src/b.cpp
++++ b/src/b.cpp
+@@ -5,1 +5,1 @@
+-old
++new
+"""
+        chunks, skipped = cr.build_chunks(diff)
+        self.assertEqual(skipped, [])
+        self.assertEqual(len(chunks), 1)
+        lines = chunks[0].splitlines()
+        self.assertIn("+++ b/src/a.cpp", lines)
+        self.assertIn("L1:  int i = 0;", lines)
+        self.assertIn("--- i;", lines)
+        self.assertIn("L2: +++ i;", lines)
+        self.assertIn("L3: +int j = i;", lines)
+        self.assertIn("L4:  return j;", lines)
+        self.assertIn("--- a/src/b.cpp", lines)
+        self.assertIn("+++ b/src/b.cpp", lines)
+        self.assertIn("L5: +new", lines)
+        annotated = cr.annotate(diff, 10000).splitlines()
+        self.assertIn("+++ b/src/b.cpp", annotated)
+        self.assertIn("L2: +++ i;", annotated)
+        self.assertIn("L5: +new", annotated)
+
     def test_findings_are_ranked_with_file_and_line(self):
         reply = json.dumps({"summary": "Changes pointer handling.", "verdict": "merge_with_changes", "findings": [
             {"file": "src/a.cpp", "line": 11, "severity": "low", "title": "t1", "detail": "see https://x.example"},

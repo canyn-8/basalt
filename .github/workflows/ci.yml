@@ -87,6 +87,8 @@ jobs:
         run: tools/check_cu_includes.sh && python3 tools/check_heavy_headers.py
       - name: File length
         run: python3 tools/check_file_lines.py
+      - name: Adapter devices
+        run: python3 tools/check_adapter_devices.py
       # every release entry after the cutoff: its Summary line, the required sections, and an index row with the same summary
       - name: Changelog entries
         run: python3 tools/check_changelog.py
@@ -131,6 +133,10 @@ jobs:
           node serve/tests/test_web_chat.cjs
           node serve/tests/test_web_buddy.cjs
           node serve/tests/test_web_share.cjs
+          node serve/tests/test_web_bench.cjs
+          node serve/tests/test_web_i18n.cjs
+          node serve/tests/test_web_reqpane.cjs
+          node serve/tests/test_web_shell.cjs
 
   # One job for every build of the plan: the whole engine ('all') or one model alone (-DBASALT_MODELS). Every build
   # configures, builds and tests alike, and restores the full build's compiler cache; only a full build on main saves one.

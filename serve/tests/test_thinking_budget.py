@@ -20,9 +20,17 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 from serve.tests.test_server import CTX, ANSWER, ROOT  # noqa: E402
 
 
+def _numbered_thoughts(copies: int) -> str:
+    """`copies` x 184 distinct reasoning bytes so long budget fixtures do not trip the 512-token loop watch."""
+    return "".join(
+        f"Step {i:03d}: let me think step by step about two plus two; two and two are four, really clear. "
+        for i in range(2 * copies)
+    )
+
+
 class ThinkingEngine(MockEngine):
     """Thinks THOUGHT, then answers; a prompt already ending its thinking gets the answer at once. Records prompts."""
-    # 184 reasoning tokens (one per byte); its 92 are more than the loop watch takes for a repeated passage
+    # 184 reasoning tokens (one per byte); two copies of 92 bytes are far below the 8-copy loop threshold
     THOUGHT = "Let me think step by step about two plus two. Two and two are four, so the answer is clear. " * 2
     ANSWER = "The answer is 4."
     end_in_thought = False      # the turn ends inside the thinking (the end token right after THOUGHT)
@@ -305,11 +313,95 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(ends([1, 2, 3] * 200)[0], 256)
         self.assertEqual(ends([9, 9, 8] + [1, 2, 3] * 200)[0], 259)
         self.assertEqual(ends(list(range(64)) * 20)[0], 512)                             # eight times, not 256 tokens
-        self.assertIsNone(ends(list(range(65)) * 20))                                    # longer than the watch reads
+        self.assertEqual(ends(list(range(75)) * 20)[0], 600)
+        self.assertEqual(ends(list(range(306)) * 20)[0], 2448)
+        self.assertEqual(ends(list(range(512)) * 20)[0], 4096)
+        self.assertIsNone(ends(list(range(513)) * 20))                                   # longer than the watch reads
+        self.assertEqual(ends(list(range(1000, 1511)) + list(range(512)) * 8)[0], 4607)  # full ring before period 512
+        self.assertIsNone(ends(list(range(1000, 1511)) + list(range(513)) * 8))
+        for p in (65, 75, 306, 512):
+            with self.subTest(gap_period=p):
+                self.assertIsNone(ends(list(range(p)) * 7 + [99999] + list(range(p)) * 7))
         self.assertIsNone(ends([1, 2, 3] * 80))
         self.assertIsNone(ends([x for i in range(300) for x in (1, 2, 1000 + i)]))       # a list that counts on
         self.assertIsNone(ends(([1, 2, 3] * 80 + [5]) * 4))                              # broken off in time
         self.assertIsNone(ends([1, 2, 3] * 200, limit=0))
+
+    def test_the_sparse_watch_matches_the_dense_reference(self):
+        from serve.service_think import LOOP_PERIOD, LOOP_TIMES, ThinkWatch
+
+        class DenseWatch:
+            def __init__(self):
+                self.run_id, self.run_n = None, 0
+                self.last = []
+                self.same = [0] * (LOOP_PERIOD + 1)
+
+            def token(self, t, reasoning):
+                if reasoning:
+                    self.run_n = self.run_n + 1 if t == self.run_id else 1
+                    self.run_id = t
+                    for p, before in enumerate(reversed(self.last), 1):
+                        self.same[p] = self.same[p] + 1 if before == t else 0
+                    self.last.append(t)
+                    if len(self.last) > LOOP_PERIOD:
+                        del self.last[0]
+                elif self.run_n:
+                    self.run_n = 0
+                    self.last, self.same = [], [0] * (LOOP_PERIOD + 1)
+
+            def looping(self, limit):
+                if not limit:
+                    return ""
+                if self.run_n >= limit:
+                    return f"repeated one token {self.run_n} times"
+                if max(self.same) >= limit // 2:
+                    for p in range(2, LOOP_PERIOD + 1):
+                        n = self.same[p] + p
+                        if self.same[p] and n >= max(limit, LOOP_TIMES * p):
+                            return f"repeated a passage of {p} tokens {n // p} times"
+                return ""
+
+        # Mix: multi-period overlap (period 4 inside 8 inside 12), gap reset, non-reasoning reset, and long period.
+        stream = (
+            [(t, True) for t in ([1, 2, 3, 4] * 70)]
+            + [(99, False)]
+            + [(t, True) for t in (list(range(2000, 2100)) + list(range(70)) * 7 + [777] + list(range(70)) * 8)]
+        )
+        sparse, dense = ThinkWatch(), DenseWatch()
+        for step, (tok, reasoning) in enumerate(stream, 1):
+            sparse.token(tok, reasoning)
+            dense.token(tok, reasoning)
+            self.assertEqual(sparse.looping(256), dense.looping(256), f"mismatch at step {step}")
+
+    def test_repeated_token_runs_with_separators(self):
+        from serve.service_think import ThinkWatch
+        # 255 identical tokens + varying separator never triggers the single-token run (255 < 256) or a passage loop.
+        varying = ThinkWatch()
+        for i in range(10):
+            for t in [0] * 255 + [1000 + i]:
+                varying.token(t, True)
+                self.assertEqual(varying.looping(256), "")
+        # 255 identical tokens + fixed separator forms a 256-token passage and triggers at exact token 2,048 (8th copy).
+        fixed = ThinkWatch()
+        fired_at = None
+        for step, t in enumerate(([0] * 255 + [999]) * 8, 1):
+            fixed.token(t, True)
+            if fixed.looping(256):
+                fired_at = (step, fixed.looping(256))
+                break
+        self.assertEqual(fired_at, (2048, "repeated a passage of 256 tokens 8 times"))
+
+    def test_a_long_repeated_passage_ends_the_thinking_and_delivers_the_answer(self):
+        passage = "Paragraph check: verifying every single detail of the calculation step by step. "  # 80 bytes
+        self.engine.THOUGHT = "Intro. " + passage * 12
+        self.engine.ANSWER = passage * 12                                           # repeated answer text is untouched
+        code, b = self.openai(max_tokens=3000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "loop")
+        self.assertEqual(msg["content"], self.engine.ANSWER)
+        self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT))
+        self.assertEqual(len(self.engine.prompts), 2)
 
     def test_the_watch_starts_anew_behind_the_thinking(self):
         from serve.service_think import ThinkWatch
@@ -395,7 +487,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_answer_room_wraps_up_long_thinking_without_a_budget(self):
         """From max_tokens 1024 on, thinking with no budget keeps the answer a quarter of the cap: 1024 - 512."""
         from serve.service_core import REASONING_WRAP_UP
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4               # 736 reasoning tokens, more than the 512
+        self.engine.THOUGHT = _numbered_thoughts(4)                    # 736 reasoning tokens, more than the 512
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -405,7 +497,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_cuts_a_budget_at_or_near_max_tokens(self):
         from serve.service_core import REASONING_WRAP_UP
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         code, b = self.openai(max_tokens=1024, reasoning_budget_tokens=1000)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -416,7 +508,7 @@ class ThinkingBudget(unittest.TestCase):
         """#1289: the wrap-up written at the answer room's limit is the thinking's. An answer that needs the whole
         reserve (512 of a 1024 cap, its end token included) is not cut by the wrap-up's tokens."""
         from serve.service_core import REASONING_WRAP_UP
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 8
+        self.engine.THOUGHT = _numbered_thoughts(8)
         self.engine.ANSWER = "4" * 511
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
@@ -429,7 +521,7 @@ class ThinkingBudget(unittest.TestCase):
         """A cap that cannot hold the wrap-up past the answer's reserve: the thinking keeps the rest of the cap and the
         bare close ends it."""
         from serve.service_core import REASONING_CLOSE
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         cap = 2 * self.svc.wrap_up_cost()                   # the reserve is half: no room for the wrap-up past it
         self.assertFalse(self.svc.wrap_up_fits(cap))
         code, b = self.openai(max_tokens=cap)
@@ -439,7 +531,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
 
     def test_answer_room_zero_reserves_nothing(self):
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         self.svc.answer_room = 0
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
@@ -447,7 +539,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_auto_halves_small_caps_without_a_budget(self):
         from serve.service_core import REASONING_WRAP_UP
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         for cap in (200, 400, 700):
             with self.subTest(cap=cap):
                 code, b = self.openai(max_tokens=cap)
@@ -457,14 +549,14 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
 
     def test_answer_room_fixed_reserve_lets_the_model_think_more(self):
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         self.svc.answer_room = 100                                     # auto would keep 512 at this cap
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)   # 924 allowed, 736 used
 
     def test_answer_room_preserves_explicit_opt_outs_and_budget_precedence(self):
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         self.svc.reasoning_budget_tokens = 20
         for fields in ({"reasoning_budget_tokens": 0, "thinking_budget_tokens": 10},
                        {"thinking_budget_tokens": 0, "thinking": {"budget_tokens": 10}},
@@ -476,7 +568,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_keeps_smaller_budgets_and_clamps_server_defaults(self):
         from serve.service_core import REASONING_WRAP_UP
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         for default, fields, expected in ((0, {"reasoning_budget_tokens": 100}, 100),
                                           (100, {}, 100), (1000, {}, 512 - self.svc.wrap_up_cost()),
                                           (1000, {"reasoning_budget_tokens": 100}, 100)):
@@ -492,7 +584,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_answer_room_uses_the_engine_clipped_cap(self):
         from serve.prompt import PromptText
         from serve.service_core import REASONING_WRAP_UP
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         self.engine.takes_text = True
         self.svc.fit_max_tokens = True      # the engine cuts the cap of a prompt that asks it to (clip=1) and refuses others
         original = self.engine.generate
@@ -557,7 +649,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40           # far longer than any budget below
+        self.engine.THOUGHT = _numbered_thoughts(40)           # far longer than any budget below
         self._pt_engine()
         for field in ({"thinking_budget_tokens": 800}, {"reasoning_budget": 800},
                       {"thinking": {"type": "enabled", "budget_tokens": 800}}):
@@ -578,7 +670,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_thinking_budget_over_max_tokens_is_still_capped_by_max_tokens(self):
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self.engine.THOUGHT = _numbered_thoughts(40)
         self._pt_engine()
         code, b = self.openai(max_tokens=1000, thinking_budget_tokens=5000)
         self.assertEqual(code, 200, b)
@@ -586,7 +678,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_thinking_budget_on_the_anthropic_route_keeps_max_tokens(self):
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self.engine.THOUGHT = _numbered_thoughts(40)
         self._pt_engine()
         for stream in (False, True):
             with self.subTest(stream=stream):
@@ -608,7 +700,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
         from serve.service_core import REASONING_WRAP_UP
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self.engine.THOUGHT = _numbered_thoughts(40)
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
@@ -620,7 +712,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_the_automatic_answer_room_is_reported_as_a_budget_wrap_up(self):
         """No budget in the request: the answer room's own limit closes the thinking, and the usage names it."""
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self.engine.THOUGHT = _numbered_thoughts(40)
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "budget")
@@ -630,7 +722,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertNotIn("reasoning_wrap_up", b["usage"]["completion_tokens_details"])
 
     def test_answer_room_on_both_apis_streaming_and_nonstreaming(self):
-        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.THOUGHT = _numbered_thoughts(4)
         for path in ("/v1/messages", "/v1/chat/completions"):
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):

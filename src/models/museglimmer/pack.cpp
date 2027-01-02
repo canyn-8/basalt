@@ -231,7 +231,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         r.section = section;
@@ -241,10 +240,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         const Json* off = t.get("offset");
-        if (!off || !off->is_number() || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
-            err = path + ": invalid range for " + name;
+        const Json* bytes = t.get("bytes");
+        if (!off || off->type != Json::Type::Int || off->neg || !bytes || bytes->type != Json::Type::Int || bytes->neg ||
+            off->u64() > sec->bytes || bytes->u64() > sec->bytes - off->u64()) {
+            err = path + ": invalid range for tensor " + name + " in section " + section;
             return false;
         }
+        r.bytes = bytes->u64();
         r.offset = sec->offset + off->u64();
         int n = 0;
         if (stq_pair_type(r.type, n)) {

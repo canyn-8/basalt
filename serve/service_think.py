@@ -1,6 +1,8 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+from collections import deque
+
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 from serve.service_core import WRAP_SOFT_MAX, pass_effective
@@ -33,17 +35,20 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
     return pass_sampling, phase_thinking
 
 
-LOOP_PERIOD = 64    # the longest passage, in tokens, whose back-to-back repeats count as a loop
+LOOP_PERIOD = 512   # the longest passage, in tokens, whose back-to-back repeats count as a loop
 LOOP_TIMES = 8      # a passage has to stand there this often as well: a long one needs more tokens than `thinking-loop-tokens`
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token or a few words repeated, or code blocks piling up."""
+    """Reads a reply's thinking for a loop: one token or a passage repeated, or code blocks piling up."""
 
     def __init__(self):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
-        self.last: list = []                    # the thinking's last LOOP_PERIOD tokens
-        self.same = [0] * (LOOP_PERIOD + 1)     # [p]: how many tokens in a row equal the one p places before them
+        self._pos = 0                           # reasoning tokens seen since the last reset
+        self._ring: list = [None] * LOOP_PERIOD
+        self._by_id: dict[object, deque[int]] = {}
+        self._same: dict[int, int] = {}         # p -> consecutive matches for offsets ending in the latest token
+        self._max_same = 0
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
 
     def token(self, t, reasoning: bool) -> None:
@@ -51,15 +56,42 @@ class ThinkWatch:
         if reasoning:
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
-            last, same = self.last, self.same
-            for p, before in enumerate(reversed(last), 1):
-                same[p] = same[p] + 1 if before == t else 0
-            last.append(t)
-            if len(last) > LOOP_PERIOD:
-                del last[0]
+            pos = self._pos
+            prev_same = self._same
+            nxt: dict[int, int] = {}
+            max_same = 0
+            hits = self._by_id.get(t)
+            if hits:
+                # `hits` is in ascending position order, so `p = pos - prev` is inserted in descending period order.
+                for prev in hits:
+                    p = pos - prev
+                    if p >= 2:
+                        c = prev_same.get(p, 0) + 1
+                        nxt[p] = c
+                        if c > max_same:
+                            max_same = c
+            self._same = nxt
+            self._max_same = max_same
+            slot = pos % LOOP_PERIOD
+            if pos >= LOOP_PERIOD:
+                old = self._ring[slot]
+                dq = self._by_id[old]
+                dq.popleft()
+                if not dq:
+                    del self._by_id[old]
+            self._ring[slot] = t
+            dq = self._by_id.get(t)
+            if dq is None:
+                self._by_id[t] = deque((pos,))
+            else:
+                dq.append(pos)
+            self._pos = pos + 1
         elif self.run_n:
-            self.run_n = 0
-            self.last, self.same = [], [0] * (LOOP_PERIOD + 1)
+            self.run_id, self.run_n = None, 0
+            self._pos = 0
+            self._by_id.clear()
+            self._same.clear()
+            self._max_same = 0
 
     def looping(self, limit: int) -> str:
         """Why the thinking counts as a loop ("" when it does not, or with `limit` 0): one token `limit` times in a row, or
@@ -68,10 +100,10 @@ class ThinkWatch:
             return ""
         if self.run_n >= limit:
             return f"repeated one token {self.run_n} times"
-        if max(self.same) >= limit // 2:        # no period is near its bar otherwise
-            for p in range(2, LOOP_PERIOD + 1):
-                n = self.same[p] + p            # the first passage counts too
-                if self.same[p] and n >= max(limit, LOOP_TIMES * p):
+        if self._max_same >= limit // 2:        # no period is near its bar otherwise
+            for p, c in reversed(self._same.items()):
+                n = c + p                       # the first passage counts too
+                if n >= max(limit, LOOP_TIMES * p):
                     return f"repeated a passage of {p} tokens {n // p} times"
         return ""
 

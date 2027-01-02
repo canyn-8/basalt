@@ -37,7 +37,9 @@ constexpr int kGateTiles = 3;   // 64-token tiles a gate/up block (the down keep
 template <bool GATE> struct Shape {
     static constexpr int bt = GATE ? kGateTiles : 2;   // 64-token tiles a block
     static constexpr int kCols = bt * kTileTokens;     // tokens a block
-    static constexpr int kAStageBytes = 2 * bt * kAStage;   // [k-tile of the stage][token tile][4608]
+    static constexpr int kATileStride = GATE ? kACodeBytes : kAStage;   // GATE keeps token scales in s_bytes
+    // GATE: [k-tile][token tile][kACodeBytes]; DOWN: [token tile][k-tile][kAStage] (contiguous 2*kAStage per token tile)
+    static constexpr int kAStageBytes = 2 * bt * kATileStride;
     static constexpr int features = GATE ? 64 : 128;   // weight rows per branch
     static constexpr int branches = GATE ? 2 : 1;
     static constexpr int row_warps = GATE ? 2 : 4, token_warps = GATE ? kGateTiles * 2 : 2;
@@ -110,6 +112,12 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, i
                  : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
                  : "memory");
 }
+__device__ __forceinline__ void tma_load_1d(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :
+                 : "r"(smem_addr(dst)), "l"(src), "r"(bytes), "r"(smem_addr(bar))
+                 : "memory");
+}
 
 // A stage's generic-proxy reads ordered before its async-proxy refill
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
@@ -130,7 +138,8 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int s = 0; s < kStages; ++s) {
-            mbar_init(full + s, 33);   // the producer's 32 cp.async arrivals and the TMA bytes' arrival
+            // GATE: 32 cp.async arrivals + 1 TMA bytes arrival; DOWN: 1 TMA bytes arrival (2D weights + 1D bulk activations)
+            mbar_init(full + s, GATE ? 33 : 1);
             mbar_init(empty + s, S::warps);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -157,27 +166,31 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             int j, tp, rb;
             job(task, j, tp, rb);
             const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
-            const int ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
             const CUtensorMap* wm = reinterpret_cast<const CUtensorMap*>(&maps.w[j]);
             // GATE: a lane pair copies whole 32-byte sectors of a row's codes (row (lane >> 1) + 16 i, the lane's
             // 16-byte half lane & 1); a lane copies the scales of row lane + 32 i
             int ctok[S::bt * 4] = {};
             const uint8_t* scale[S::bt * 2] = {};
             const uint8_t* a_src = nullptr;
+            int active_rows = 0, ntiles = 0;
             if constexpr (GATE) {
+                active_rows = (min(S::kCols, cnt - first) + 15) & ~15;
                 // a padded row reads the block's first token: its outputs are never stored
 #pragma unroll
                 for (int i = 0; i < S::bt * 4; ++i) {
                     const int r = (lane >> 1) + 16 * i;
-                    ctok[i] = a.ids[row0 + first + (first + r < cnt ? r : 0)];
+                    if (r < active_rows) ctok[i] = a.ids[row0 + first + (first + r < cnt ? r : 0)];
                 }
 #pragma unroll
                 for (int i = 0; i < S::bt * 2; ++i) {
                     const int r = lane + 32 * i;
-                    const int tok = a.ids[row0 + first + (first + r < cnt ? r : 0)];
-                    scale[i] = a.a4s + (size_t) tok * (size_t) (a.k / 16);
+                    if (r < active_rows) {
+                        const int tok = a.ids[row0 + first + (first + r < cnt ? r : 0)];
+                        scale[i] = a.a4s + (size_t) tok * (size_t) (a.k / 16);
+                    }
                 }
             } else {
+                ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
                 a_src = a.a4 + (size_t) (a.tile_off[j] + S::bt * tp) * tile_stride;
             }
             for (int kt = 0; kt < steps; ++kt, ++step) {
@@ -185,45 +198,45 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                 mbar_wait(empty + stage, ((step / kStages) & 1) ^ 1);
                 uint8_t* as = smem + stage * S::stage;
                 uint8_t* bs = as + S::kAStageBytes;
-                if (lane == 0) {
-                    mbar_expect_tx(full + stage, S::b_bytes);
-#pragma unroll
-                    for (int b = 0; b < S::branches; ++b)
-                        tma_load_2d(bs + b * S::features * kStepBytes, wm, kt * kStepBytes,
-                                    (b ? a.half : 0) + rb * S::features, full + stage);
-                }
                 if constexpr (GATE) {
+                    if (lane == 0) {
+                        mbar_expect_tx(full + stage, S::b_bytes);
+#pragma unroll
+                        for (int b = 0; b < S::branches; ++b)
+                            tma_load_2d(bs + b * S::features * kStepBytes, wm, kt * kStepBytes,
+                                        (b ? a.half : 0) + rb * S::features, full + stage);
+                    }
                     // a row's code bytes of the stage as four sectors: sector v holds 16-byte chunks 2 (v % 2) and 2 (v % 2) + 1 of k-tile v / 2
 #pragma unroll
                     for (int i = 0; i < S::bt * 4; ++i) {
                         const int r = (lane >> 1) + 16 * i;
-                        if (r >= ntiles * kTileTokens) continue;
+                        if (r >= active_rows) continue;
                         const int q = r % kTileTokens;
                         const uint8_t* src = a.a4 + (size_t) ctok[i] * (size_t) (a.k / 2) + (size_t) kt * (kStep / 2) + 16 * (lane & 1);
 #pragma unroll
                         for (int v = 0; v < 4; ++v) {
                             const int u = v >> 1, c = 2 * (v & 1) + (lane & 1);
-                            uint8_t* dst = as + (u * S::bt + r / kTileTokens) * kAStage;
+                            uint8_t* dst = as + (u * S::bt + r / kTileTokens) * S::kATileStride;
                             cp_async16(dst + q * 64 + ((c ^ ((q >> 1) & 3)) << 4), src + 32 * v);
                         }
                     }
 #pragma unroll
                     for (int i = 0; i < S::bt * 2; ++i) {
                         const int r = lane + 32 * i;
-                        if (r < ntiles * kTileTokens) cp_async16(bs + S::b_bytes + r * 16, scale[i] + (size_t) kt * 16);
+                        if (r < active_rows) cp_async16(bs + S::b_bytes + r * 16, scale[i] + (size_t) kt * 16);
                     }
+                    cp_arrive(full + stage);
                 } else {
-#pragma unroll
-                    for (int u = 0; u < 2; ++u) {
-                        const int ka = 2 * kt + u;
-                        for (int c = lane; c < ntiles * (kAStage / 16); c += 32) {
-                            const int tt = c / (kAStage / 16), off = c % (kAStage / 16);
-                            cp_async16(as + (u * S::bt + tt) * kAStage + 16 * off,
-                                       a_src + tt * tile_stride + (size_t) ka * kAStage + 16 * off);
+                    if (lane == 0) {
+                        mbar_expect_tx(full + stage, (uint32_t) (S::b_bytes + 2 * ntiles * kAStage));
+                        tma_load_2d(bs, wm, kt * kStepBytes, rb * S::features, full + stage);
+                        for (int tt = 0; tt < ntiles; ++tt) {
+                            tma_load_1d(as + (size_t) tt * 2 * kAStage,
+                                        a_src + (size_t) tt * tile_stride + (size_t) (2 * kt) * kAStage,
+                                        (uint32_t) (2 * kAStage), full + stage);
                         }
                     }
                 }
-                cp_arrive(full + stage);
             }
         }
         return;
@@ -257,7 +270,8 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     for (int m = 0; m < S::mt; ++m) {
                         const int base = col_begin + m * 16;
                         if (base >= columns) continue;
-                        const uint8_t* as = as0 + (u * S::bt + base / kTileTokens) * kAStage;
+                        const uint8_t* as = GATE ? (as0 + (u * S::bt + base / kTileTokens) * S::kATileStride)
+                                                 : (as0 + ((base / kTileTokens) * 2 + u) * kAStage);
                         const int q0 = base % kTileTokens, row = q0 + a_row;
                         ldmatrix_x4(af[m][0], af[m][1], af[m][2], af[m][3], smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                         if constexpr (GATE) asc[m] = *(const uint32_t*) (bs + S::b_bytes + (base + sfa_row) * 16 + u * 8 + 4 * s);
@@ -278,8 +292,8 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                                 if (col_begin + m * 16 < columns) mma_fp4(acc[m][b][n], af[m], w0, w1, asc[m], sb);
                         }
                 }
+                fence_reads();
             }
-            fence_reads();
             __syncwarp();
             if (lane == 0) mbar_arrive(empty + stage);
         }
@@ -387,6 +401,12 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
     if (f == nullptr) {
         basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
         core::end_engine(1);
+    }
+    if constexpr (!GATE) {
+        if (((uintptr_t) a.a4 & 15u) != 0) {
+            basalt::log::error("basalt", "prefill fp4: down activations are not 16-byte aligned");
+            core::end_engine(1);
+        }
     }
     static thread_local Maps maps;
     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;

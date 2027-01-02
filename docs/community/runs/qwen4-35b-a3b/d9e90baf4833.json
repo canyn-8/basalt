@@ -1,0 +1,41 @@
+{
+  "submitter": "VershinaStudio",
+  "date": "2027-01-02",
+  "commit": "4609361b2a",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 200,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 7.1,
+      "sm_mhz": 3052,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "AMD Ryzen 7 5700X, 8 cores",
+  "ram_gbps": 49.5,
+  "os": "Windows",
+  "quant": "STQ_P1_W18_N58",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 5771.8,
+  "prefill_64k_tps": 5680.9,
+  "decode_tps": 309.5,
+  "decode_conv_tps": 130.6,
+  "decode_struct_tps": 555.7,
+  "decode_prose_tps": 117.3,
+  "accept_conv_pct": 58.2,
+  "accept_struct_pct": 90.7,
+  "accept_prose_pct": 49.8,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "ssd_experts": 0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "STQ 3.200 bpw v4 16GB pack, single RTX 5060 Ti, PCIe 3.0 x8, Windows"
+}

@@ -571,6 +571,98 @@ void print_hash(const char* name, const Run& r) {
                 (unsigned long long) out);
 }
 
+// Small-count routing: every expert has cnt in [0, 64] (covering 0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64).
+Routing small_routing(int T, std::mt19937& rng) {
+    std::vector<std::vector<int32_t>> lists((size_t) E);
+    std::vector<int32_t> pool((size_t) T);
+    for (int e = 0; e < E; ++e) {
+        int c = (e % 65);
+        if (c > 32 && (e & 1)) c = (e * 7) % 33;   // mix small and mid counts while hitting all counts 0..64
+        c = std::min(c, T);
+        std::vector<int32_t>& l = lists[(size_t) e];
+        for (int t = 0; t < std::min(c, 4); ++t) l.push_back(t);
+        for (int t = 0; t < T; ++t) pool[(size_t) t] = t;
+        for (int i = 4; i < c; ++i) {
+            const int k = i + (int) (rng() % (uint32_t) (T - i));
+            std::swap(pool[(size_t) i], pool[(size_t) k]);
+            l.push_back(pool[(size_t) i]);
+        }
+        std::sort(l.begin(), l.end());
+    }
+    return from_lists(T, lists, {fp4::kMaxBatch, E - fp4::kMaxBatch});
+}
+
+// Concurrent dual-stream safety: run two distinct routings concurrently on two non-default CUDA streams from two
+// host threads and assert bitwise identity against single-stream references.
+void check_dual_stream(const Routing& R0, const Dev& x0, const Run& ref0,
+                       const Routing& R1, const Dev& x1, const Run& ref1, const Dev& blobs) {
+    struct Slot {
+        const Routing& R;
+        const Dev& x;
+        const Run& ref;
+        Dev bounds, ids, a4x, gsx, tile_off, blk_off, blk_gate, h, a4h, gsh, out;
+        cudaStream_t s = nullptr;
+        Slot(const Routing& r, const Dev& dx, const Run& rf)
+            : R(r), x(dx), ref(rf),
+              bounds(((size_t) E + 1) * 4), ids((size_t) r.rows() * 4), a4x(fp4::token_bytes(r.T, N)),
+              gsx((size_t) r.T * 4), tile_off(((size_t) E + 1) * 4), blk_off(((size_t) E + 1) * 4),
+              blk_gate(((size_t) E + 1) * 4), h((size_t) r.rows() * FF * 2), a4h(fp4::a4_bytes(r.rows(), FF, E)),
+              gsh(fp4::scale_count(r.rows(), E) * 4), out((size_t) r.rows() * N * 2) {
+            up(bounds, r.bounds);
+            up(ids, r.ids);
+            ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "dual stream");
+        }
+        ~Slot() { cudaStreamDestroy(s); }
+        void launch_once(const Dev& blobs) {
+            fp4::quantize_tokens(x.as<float>(), R.T, N, N, a4x.p, gsx.as<float>(), s);
+            fp4::plan_blocks(bounds.as<int32_t>(), E, tile_off.as<int32_t>(), blk_off.as<int32_t>(), s, blk_gate.as<int32_t>());
+            int e0 = 0;
+            for (const int n : R.batches) {
+                fp4::Batch b;
+                b.n = n;
+                for (int i = 0; i < n; ++i) b.blob[i] = blobs.as<uint8_t>() + (size_t) (e0 + i) * STRIDE;
+                b.bounds = bounds.as<int32_t>() + e0;
+                b.tile_off = tile_off.as<int32_t>() + e0;
+                b.blk_off = blk_off.as<int32_t>() + e0;
+                b.blk_gate = blk_gate.as<int32_t>() + e0;
+                b.ids = ids.as<int32_t>();
+                b.a4x = a4x.p;
+                b.gsx = gsx.as<float>();
+                b.tokens = R.T;
+                b.total_rows = R.rows();
+                b.down_off = DOWN_OFF;
+                b.tail_off = TAIL_OFF;
+                b.h_bf16 = h.as<uint16_t>();
+                b.a4h = a4h.p;
+                b.gsh = gsh.as<float>();
+                b.dm = out.as<float>();
+                b.dm16 = out.as<uint16_t>();
+                b.n_embd = N;
+                b.ff = FF;
+                fp4::run_batch(b, s);
+                e0 += n;
+            }
+        }
+    };
+    Slot s0(R0, x0, ref0), s1(R1, x1, ref1);
+    std::thread t0([&] { for (int i = 0; i < 4; ++i) s0.launch_once(blobs); ck(cudaStreamSynchronize(s0.s), "sync s0"); });
+    std::thread t1([&] { for (int i = 0; i < 4; ++i) s1.launch_once(blobs); ck(cudaStreamSynchronize(s1.s), "sync s1"); });
+    t0.join();
+    t1.join();
+    auto check_slot = [&](const char* tag, const Slot& sl) {
+        const auto h = down<uint16_t>(sl.h, sl.ref.h.size());
+        const auto o = down<uint16_t>(sl.out, sl.ref.out16.size());
+        const bool ok = std::memcmp(h.data(), sl.ref.h.data(), h.size() * 2) == 0 &&
+                        std::memcmp(o.data(), sl.ref.out16.data(), o.size() * 2) == 0;
+        if (!ok) fail(std::string("dual-stream: ") + tag + " differs from single-stream reference");
+        return ok;
+    };
+    const bool ok0 = check_slot("stream0", s0);
+    const bool ok1 = check_slot("stream1", s1);
+    std::printf("  dual-stream: 2 concurrent non-default streams x 4 iters, H and output bitwise -> %s\n",
+                ok0 && ok1 ? "ok" : "FAIL");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -587,18 +679,28 @@ int main(int argc, char** argv) {
     fp4::warm();
 
     std::mt19937 rng(5);
+    if (bench) {
+        const int Ts[] = {256, 512, 1024, 2048, 4096, 16739};
+        for (const int T : Ts) {
+            std::mt19937 brng(5);
+            const Routing br = read_routing(T, brng);
+            const std::vector<float> bx = make_tokens(T, brng);
+            Dev dbx(bx.size() * 4);
+            up(dbx, bx);
+            const Run r = run_layer(br, dbx, dblobs, true, 20);
+            const std::string tag = "T" + std::to_string(T);
+            print_hash(tag.c_str(), r);
+            std::printf("bench: T=%d x top %d over %d experts (%lld rows, %d batches), BF16 output: %.1f us a layer\n",
+                        T, TOPK, E, (long long) br.rows(), (int) br.batches.size(), r.us);
+        }
+        return 0;
+    }
+
     const int TR = 16739;
     const Routing read = read_routing(TR, rng);
     const std::vector<float> xr = make_tokens(TR, rng);
     Dev dxr(xr.size() * 4);
     up(dxr, xr);
-    if (bench) {
-        const Run r = run_layer(read, dxr, dblobs, true, 20);
-        print_hash("read", r);
-        std::printf("bench: run_batch, %d tokens x top %d over %d experts (%lld rows, %d batches), BF16 output: %.1f us a layer\n",
-                    TR, TOPK, E, (long long) read.rows(), (int) read.batches.size(), r.us);
-        return 0;
-    }
 
     std::printf("edges: 1200 tokens, named expert counts, batches of 128 + 128\n");
     const int TE = 1200;
@@ -619,6 +721,21 @@ int main(int argc, char** argv) {
     check_moved(ea, a16, eb, b16);
     print_hash("edges", a16);
     print_hash("edges-fp32", a32);
+
+    std::printf("small-cnt: cnt 0..64 across 256 experts (n = 128 batches)\n");
+    const Routing sm = small_routing(TE, rng);
+    const Run sm16 = run_layer(sm, dxe, dblobs, true);
+    const Run sm32 = run_layer(sm, dxe, dblobs, false);
+    if (std::memcmp(sm16.h.data(), sm32.h.data(), sm16.h.size() * 2) != 0)
+        fail("small-cnt: H differs between BF16 and FP32 output runs");
+    check_plan("small-cnt", sm, sm16);
+    check_products("small-cnt", sm, te, blobs, sm16, &sm32, false);
+    check_zero_and_guard("small-cnt BF16", sm, sm16);
+    check_zero_and_guard("small-cnt FP32", sm, sm32);
+    print_hash("small-cnt", sm16);
+
+    std::printf("dual-stream: concurrent fp4::run_batch on two streams (edges + small-cnt)\n");
+    check_dual_stream(ea, dxe, a16, sm, dxe, sm16, dblobs);
 
     std::printf("read: %d tokens x top %d, %lld rows, batches of 128 + 128, sampled rows\n", TR, TOPK, (long long) read.rows());
     const Run r16 = run_layer(read, dxr, dblobs, true);

@@ -15,6 +15,10 @@ check that both pages still render.
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
 - When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.
   In a stream, `timings` sits next to `response` on the `response.completed` or `response.incomplete` event.
+- On `/v1/chat/completions` and `/apply-template`, limit the functions offered this turn with
+  `"tool_choice": {"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"read"}]}`.
+  Use `auto` to allow a text answer or `required` to force a call. Each name must match
+  exactly one function in the request's `tools`. Past calls and results stay in the history.
 - On `/v1/responses`, replay a `custom_tool_call` with its text `input` and return a `custom_tool_call_output`
   with the same `call_id`. For client-side tool search, replay the `tool_search_call` and a `tool_search_output`
   listing the tools or namespaces found. Keep `tool_search` in `tools` to make discovered tools available
@@ -46,6 +50,7 @@ check that both pages still render.
 - `POST /pause` refuses new inference and load requests with 503 and `Retry-After`. Existing requests continue, and health
   and status remain available. Send `{"unload": true}` to release loaded models too. If the response says `"unload": "busy"`,
   retry after requests drain. A successful server-wide `POST /wake` resumes admission.
+  See [sleeping engine migration](gpu-migration.md) for restoring a single-GPU engine on a different physical GPU.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.

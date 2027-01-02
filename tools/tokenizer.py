@@ -142,9 +142,11 @@ class Tokenizer:
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
-            if parts[0] not in self.ids or parts[1] not in self.ids:
+            left, right = self.ids.get(parts[0]), self.ids.get(parts[1])
+            if left is None or right is None:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+            # Keep the vocabulary strings alive in the keys instead of two split strings per merge.
+            self.ranks[(tokens[left], tokens[right])] = i
         if pre not in PRE_PATTERNS and pre not in QWEN_PRES:
             print("tokenizer: unknown tokenizer.ggml.pre %r, splitting text as Qwen3.5 does; token ids may differ "
                   "from the model's" % pre, file=sys.stderr)
@@ -311,7 +313,7 @@ class Tokenizer:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                     got.append(i)
             if len(piece) <= self.PIECE_CACHE_CHARS and len(cache) < self.PIECE_CACHE_MAX:
-                cache[piece] = got
+                cache[piece] = tuple(got)
             out.extend(got)
         return out
 
@@ -417,7 +419,17 @@ class Tokenizer:
         if pos < len(text):
             out.extend(self._encode_run(text, pos, len(text), cuts))
         if marks:
-            self._keep(text, pat, spans, cuts, marks, out.copy())
+            # A resume needs IDs through the last mark and enough text to rule out a longer literal.
+            # Copy the prefix only when that drops a substantial part of the text.
+            end, count = marks[-1]
+            limit = end + self._longest_special
+            if len(text) - limit >= max(1024, len(text) // 4):
+                text = text[:limit]
+                if spans:
+                    spans = spans[:bisect.bisect_left(spans, (end,))]
+                if cuts:
+                    cuts = cuts[:bisect.bisect_left(cuts, end)]
+            self._keep(text, pat, spans, cuts, marks, out[:count])
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:

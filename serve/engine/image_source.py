@@ -170,15 +170,18 @@ def _url_host(source: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ data: URLs
+def compact_base64(payload: str) -> str:
+    """Strip line wrapping without copying an already compact payload."""
+    return payload.translate(_WS) if any(c in payload for c in _WHITESPACE) else payload
+
+
 def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
     head, comma, payload = source.partition(",")
     if not comma:
         raise ValueError("a data: URL needs a comma before its payload")
     if ";base64" not in head.lower():
         raise ValueError("a data: URL must be base64")
-    # Avoid copying a compact base64 payload just to remove whitespace it doesn't contain.
-    if any(c in payload for c in _WHITESPACE):
-        payload = payload.translate(_WS)
+    payload = compact_base64(payload)
     if not payload:
         raise ValueError("a data: URL's payload is empty")
     if len(payload) > (kind.max_bytes + 2) // 3 * 4:   # checked before anything is decoded
